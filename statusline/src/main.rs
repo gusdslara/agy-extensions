@@ -449,7 +449,7 @@ fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
     if all_items.is_empty() {
         all_items.push(c(mode, GRAY, "uso: carregando…"));
     }
-    vec![Seg { head: c(mode, YELLOW, "⚡"), items: all_items, isep: c(mode, GRAY, " · ") }]
+    vec![Seg { head: String::new(), items: all_items, isep: c(mode, GRAY, " · ") }]
 }
 
 // ---------- git direto nos arquivos ----------
