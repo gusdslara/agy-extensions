@@ -413,12 +413,16 @@ fn circle_icon(pct: f64) -> &'static str {
 }
 
 fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
-    let groups: [(&str, &str); 2] = [("gemini", "G"), ("claude", "A")];
+    let groups: [(&str, &str, &str); 2] = [
+        ("gemini", "✦ Gem", "✦ Gemini"),
+        ("claude", "✻ Ant", "✻ Anthropic"),
+    ];
     let mut all_items = vec![];
     let show_reset = width >= 68;
     let show_all_resets = width >= 95;
 
-    for (gkey, glabel) in groups {
+    for (gkey, short_lbl, long_lbl) in groups {
+        let glabel = if width >= 95 { long_lbl } else { short_lbl };
         let g = &u[gkey];
         let mut parts = vec![];
         for (wkey, wlabel) in [("five_hour", "5h"), ("seven_day", "7d")] {
