@@ -36,6 +36,7 @@ const RED_DIM: Rgb = (218, 54, 51);
 const GRAY: Rgb = (177, 186, 196);
 const YELLOW: Rgb = (227, 179, 65);
 const BLUE: Rgb = (121, 192, 255);
+const ORANGE: Rgb = (232, 132, 84);
 const TMUX_BG: &str = "#161b22";
 const TMUX_FG: &str = "#e6edf3";
 
@@ -413,15 +414,15 @@ fn circle_icon(pct: f64) -> &'static str {
 }
 
 fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
-    let groups: [(&str, &str, &str); 2] = [
-        ("gemini", "✦ Gem", "✦ Gemini"),
-        ("claude", "✻ Ant", "✻ Anthropic"),
+    let groups: [(&str, &str, &str, Rgb); 2] = [
+        ("gemini", "✦ Gem", "✦ Gemini", BLUE),
+        ("claude", "✻ Ant", "✻ Anthropic", ORANGE),
     ];
     let mut all_items = vec![];
     let show_reset = width >= 68;
     let show_all_resets = width >= 95;
 
-    for (gkey, short_lbl, long_lbl) in groups {
+    for (gkey, short_lbl, long_lbl, gcolor) in groups {
         let glabel = if width >= 95 { long_lbl } else { short_lbl };
         let g = &u[gkey];
         let mut parts = vec![];
@@ -443,7 +444,7 @@ fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
             parts.push(s);
         }
         if !parts.is_empty() {
-            all_items.push(c(mode, BLUE, &format!("{} ", glabel)) + &parts.join(" "));
+            all_items.push(c(mode, gcolor, &format!("{} ", glabel)) + &parts.join(" "));
         }
     }
     if all_items.is_empty() {
