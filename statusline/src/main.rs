@@ -394,32 +394,48 @@ fn format_reset_local(s: &str) -> String {
     }
 }
 
-fn usage_seg(u: &Value, is_claude_model: bool, mode: OutputMode) -> Seg {
-    let group = if is_claude_model && u["claude"]["five_hour"].is_object() {
-        &u["claude"]
-    } else {
-        &u["gemini"]
-    };
-    let mut items = vec![];
-    for (k, l) in [("five_hour", "5h"), ("seven_day", "7d")] {
-        let w = &group[k];
-        let Some(pct) = w["used_percentage"].as_f64() else { continue };
-        let col = if pct < 50.0 { GREEN } else if pct < 80.0 { YELLOW } else { RED };
-        let n = (pct.clamp(0.0, 100.0) / 20.0).round() as usize;
-        let mut s = c(mode, GRAY, &format!("{} ", l))
-            + &c(mode, col, &format!("{}{} {}%", "▰".repeat(n), "▱".repeat(5 - n), pct.round() as i64));
-        if let Some(rl) = w["reset_local"].as_str().filter(|x| !x.is_empty()) {
-            let lbl = format_reset_local(rl);
-            if !lbl.is_empty() {
-                s += &c(mode, GRAY, &format!(" ↻{}", lbl));
+fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
+    let groups: [(&str, &str); 2] = [("gemini", "G"), ("claude", "A")];
+    let mut all_items = vec![];
+    // Escolhe nível de detalhe conforme a largura disponível:
+    // >= 95 cols: barrinhas + horário de reset
+    // >= 68 cols: sem barrinhas, com horário de reset do 5h
+    // < 68 cols (modo vertical/celular): ultra compacto "G 5h 9% 7d 4% · A 5h 0% 7d 0%"
+    let show_bars = width >= 95;
+    let show_reset = width >= 68;
+
+    for (gkey, glabel) in groups {
+        let g = &u[gkey];
+        let mut parts = vec![];
+        for (wkey, wlabel) in [("five_hour", "5h"), ("seven_day", "7d")] {
+            let w = &g[wkey];
+            let Some(pct) = w["used_percentage"].as_f64() else { continue };
+            let col = if pct < 50.0 { GREEN } else if pct < 80.0 { YELLOW } else { RED };
+            let mut s = c(mode, GRAY, &format!("{} ", wlabel));
+            if show_bars {
+                let n = (pct.clamp(0.0, 100.0) / 20.0).round() as usize;
+                s += &c(mode, col, &format!("{}{} {}%", "▰".repeat(n), "▱".repeat(5 - n), pct.round() as i64));
+            } else {
+                s += &c(mode, col, &format!("{}%", pct.round() as i64));
             }
+            if show_reset && (show_bars || wkey == "five_hour") {
+                if let Some(rl) = w["reset_local"].as_str().filter(|x| !x.is_empty()) {
+                    let lbl = format_reset_local(rl);
+                    if !lbl.is_empty() {
+                        s += &c(mode, GRAY, &format!(" ↻{}", lbl));
+                    }
+                }
+            }
+            parts.push(s);
         }
-        items.push(s);
+        if !parts.is_empty() {
+            all_items.push(c(mode, BLUE, &format!("{} ", glabel)) + &parts.join(" "));
+        }
     }
-    if items.is_empty() {
-        items.push(c(mode, GRAY, "uso: carregando"));
+    if all_items.is_empty() {
+        all_items.push(c(mode, GRAY, "uso: carregando…"));
     }
-    Seg { head: c(mode, YELLOW, "⚡"), items, isep: c(mode, GRAY, " · ") }
+    vec![Seg { head: c(mode, YELLOW, "⚡"), items: all_items, isep: c(mode, GRAY, " · ") }]
 }
 
 // ---------- git direto nos arquivos ----------
@@ -1651,30 +1667,17 @@ fn render(opts: &Opts) -> Vec<String> {
         .unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into()).unwrap_or_default());
 
     let st = if sid != "nosession" { session_state(sid, &proj) } else { State::default() };
-    let model_label = format_model_name(&st.model);
-    let is_claude_model = st.model.to_lowercase().contains("claude") || st.model.to_lowercase().contains("gpt");
 
     let cols = opts.width_override.unwrap_or_else(term_cols);
     let width = if opts.mode == OutputMode::Tmux {
-        // reserva espaço para [session_name] e relógio no tmux
-        cols.saturating_sub(24).max(40)
+        // Na 2ª row do tmux (status 2), a barra usa a largura inteira do cliente
+        cols.max(30)
     } else {
         cols.saturating_sub(2).max(20)
     };
 
-    let mut segs = vec![];
-    let sess_badge = match active.and_then(|s| if s.title.is_empty() { None } else { Some(s.title.as_str()) }) {
-        Some(t) if opts.mode == OutputMode::Tmux => {
-            let short: String = t.chars().take(20).collect();
-            let short = if t.chars().count() > 20 { format!("{}…", short.trim_end()) } else { short };
-            format!("{} {}", c(opts.mode, BLUE, &model_label), c(opts.mode, GRAY, &format!("· {}", short)))
-        }
-        _ => c(opts.mode, BLUE, &model_label),
-    };
-    segs.push(Seg { head: String::new(), items: vec![sess_badge], isep: String::new() });
-
     let u = get_usage();
-    segs.push(usage_seg(&u, is_claude_model, opts.mode));
+    let mut segs = usage_segs(&u, width, opts.mode);
 
     let waits = waiting_sessions(&sessions, sid);
     let wait_at = segs.len();
@@ -1814,11 +1817,15 @@ fn install_tmux() {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "agy-statusline".into());
     let start_mark = "# >>> agy-extensions: statusline >>>";
     let end_mark = "# <<< agy-extensions: statusline <<<";
+    // Usa 2 rows na barra inferior do tmux:
+    //   row 0 = barra padrão do tmux ([sessão] janelas %H:%M)
+    //   row 1 = agy-statusline ocupando 100% da largura (ideal para tela vertical/estreita)
     let block = format!(
         "{start}\n\
+set -g status 2\n\
 set -g status-interval 5\n\
-set -g status-right-length 180\n\
-set -g status-right '#({exe} --tmux --title \"#{{pane_title}}\" --cwd \"#{{pane_current_path}}\" --width \"#{{client_width}}\") %H:%M'\n\
+set -gu status-right\n\
+set -g status-format[1] '#[align=left]#({exe} --tmux --title \"#{{pane_title}}\" --cwd \"#{{pane_current_path}}\" --width \"#{{client_width}}\")'\n\
 {end}\n",
         start = start_mark,
         exe = exe,
