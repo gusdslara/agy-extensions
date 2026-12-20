@@ -29,13 +29,15 @@ const DIAS: [&str; 7] = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"];
 const MAINS: [&str; 5] = ["main", "master", "develop", "dev", "HEAD"];
 
 type Rgb = (u8, u8, u8);
-const GREEN: Rgb = (63, 185, 80);
-const PURPLE: Rgb = (163, 113, 247);
-const RED: Rgb = (248, 81, 73);
-const RED_DIM: Rgb = (150, 62, 58);
-const GRAY: Rgb = (139, 148, 158);
-const YELLOW: Rgb = (210, 153, 34);
-const BLUE: Rgb = (88, 166, 255);
+const GREEN: Rgb = (86, 211, 100);
+const PURPLE: Rgb = (188, 140, 255);
+const RED: Rgb = (255, 123, 114);
+const RED_DIM: Rgb = (218, 54, 51);
+const GRAY: Rgb = (177, 186, 196);
+const YELLOW: Rgb = (227, 179, 65);
+const BLUE: Rgb = (121, 192, 255);
+const TMUX_BG: &str = "#161b22";
+const TMUX_FG: &str = "#e6edf3";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -48,7 +50,7 @@ fn c(mode: OutputMode, rgb: Rgb, s: &str) -> String {
         OutputMode::Ansi => format!("\x1b[38;2;{};{};{}m{}\x1b[0m", rgb.0, rgb.1, rgb.2, s),
         OutputMode::Tmux => {
             let escaped = s.replace('#', "##");
-            format!("#[fg=#{:02x}{:02x}{:02x}]{}#[default]", rgb.0, rgb.1, rgb.2, escaped)
+            format!("#[fg=#{:02x}{:02x}{:02x},bg={TMUX_BG}]{escaped}#[fg={TMUX_FG},bg={TMUX_BG}]", rgb.0, rgb.1, rgb.2)
         }
     }
 }
@@ -394,15 +396,27 @@ fn format_reset_local(s: &str) -> String {
     }
 }
 
+/// Ícone circular de progresso (1 coluna em fontes monospace).
+fn circle_icon(pct: f64) -> &'static str {
+    let p = pct.clamp(0.0, 100.0);
+    if p < 12.5 {
+        "○"
+    } else if p < 37.5 {
+        "◔"
+    } else if p < 62.5 {
+        "◑"
+    } else if p < 87.5 {
+        "◕"
+    } else {
+        "●"
+    }
+}
+
 fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
     let groups: [(&str, &str); 2] = [("gemini", "G"), ("claude", "A")];
     let mut all_items = vec![];
-    // Escolhe nível de detalhe conforme a largura disponível:
-    // >= 95 cols: barrinhas + horário de reset
-    // >= 68 cols: sem barrinhas, com horário de reset do 5h
-    // < 68 cols (modo vertical/celular): ultra compacto "G 5h 9% 7d 4% · A 5h 0% 7d 0%"
-    let show_bars = width >= 95;
     let show_reset = width >= 68;
+    let show_all_resets = width >= 95;
 
     for (gkey, glabel) in groups {
         let g = &u[gkey];
@@ -411,14 +425,10 @@ fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
             let w = &g[wkey];
             let Some(pct) = w["used_percentage"].as_f64() else { continue };
             let col = if pct < 50.0 { GREEN } else if pct < 80.0 { YELLOW } else { RED };
-            let mut s = c(mode, GRAY, &format!("{} ", wlabel));
-            if show_bars {
-                let n = (pct.clamp(0.0, 100.0) / 20.0).round() as usize;
-                s += &c(mode, col, &format!("{}{} {}%", "▰".repeat(n), "▱".repeat(5 - n), pct.round() as i64));
-            } else {
-                s += &c(mode, col, &format!("{}%", pct.round() as i64));
-            }
-            if show_reset && (show_bars || wkey == "five_hour") {
+            let icon = circle_icon(pct);
+            let mut s = c(mode, GRAY, &format!("{} ", wlabel))
+                + &c(mode, col, &format!("{}{}%", icon, pct.round() as i64));
+            if show_reset && (show_all_resets || wkey == "five_hour") {
                 if let Some(rl) = w["reset_local"].as_str().filter(|x| !x.is_empty()) {
                     let lbl = format_reset_local(rl);
                     if !lbl.is_empty() {
@@ -1467,6 +1477,7 @@ fn ago(secs: f64) -> String {
     if m < 1 { "agora".into() } else if m < 60 { format!("há {} min", m) } else { format!("há {}h{:02}", m / 60, m % 60) }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Fim {
     Pergunta,
@@ -1622,6 +1633,7 @@ fn waiting_seg(ws: &[Wait], max: usize, mode: OutputMode) -> Seg {
     Seg { head, items, isep: c(mode, GRAY, " · ") }
 }
 
+#[allow(dead_code)]
 fn format_model_name(raw: &str) -> String {
     if raw.is_empty() {
         if let Some(s) = rjson(&agy_dir().join("settings.json")) {
@@ -1825,9 +1837,11 @@ fn install_tmux() {
 set -g status 2\n\
 set -g status-interval 5\n\
 set -gu status-right\n\
-set -g status-format[1] '#[align=left]#({exe} --tmux --title \"#{{pane_title}}\" --cwd \"#{{pane_current_path}}\" --width \"#{{client_width}}\")'\n\
+set -g status-format[1] '#[fill={bg},bg={bg},fg={fg},align=left]#({exe} --tmux --title \"#{{pane_title}}\" --cwd \"#{{pane_current_path}}\" --width \"#{{client_width}}\")'\n\
 {end}\n",
         start = start_mark,
+        bg = TMUX_BG,
+        fg = TMUX_FG,
         exe = exe,
         end = end_mark
     );
@@ -1943,6 +1957,15 @@ Claude and GPT models  Five Hour Limit Remaining  80%   2026-12-20 21:00 -04
         assert_eq!(classify("Feito.\n\nMe avise quando reiniciar."), Fim::Pedido);
         assert_eq!(classify("Tudo atualizado na main."), Fim::Concluiu);
         assert_eq!(classify("Veja https://example.com/a?b=1"), Fim::Concluiu);
+    }
+
+    #[test]
+    fn circle_icons_progress() {
+        assert_eq!(circle_icon(0.0), "○");
+        assert_eq!(circle_icon(20.0), "◔");
+        assert_eq!(circle_icon(50.0), "◑");
+        assert_eq!(circle_icon(75.0), "◕");
+        assert_eq!(circle_icon(98.0), "●");
     }
 
     #[test]
