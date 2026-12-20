@@ -1,0 +1,4 @@
+target/
+statusline/target/
+*.tmp*
+.DS_Store
