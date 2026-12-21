@@ -9,6 +9,8 @@ Extensões para o **Antigravity CLI (`agy`)**, inspiradas no `claudecode-extensi
 | [`ctrl-backspace`](ctrl-backspace/) | `Ctrl+Backspace` apaga a palavra atrás no `agy` (via tmux) |
 | [`ctrl-apagar-direto`](ctrl-apagar-direto/) | `Ctrl+Backspace` apaga a palavra atrás no `agy` aberto direto no terminal, sem tmux (`Ctrl+Delete` o `agy` já faz sozinho) |
 
+**Complemento:** [`complementos/claudecode-extensions-statusline-v0.7.0`](complementos/claudecode-extensions-statusline-v0.7.0/) traz os binários da última release da statusline do [`claudecode-extensions`](https://github.com/Chatpolos/claudecode-extensions), para usar o Claude Code ao lado do `agy`.
+
 ## Destaques da `statusline`
 
 - **Uso completo do AGY (`5h` e `7d`)**: exibe simultaneamente **Gemini (`✦ Gem` / `✦ Gemini`)** e **Anthropic (`✻ Ant` / `✻ Anthropic`)** com ícones circulares de progresso (`○ ◔ ◑ ◕ ●`), cores por faixa (`< 50%` verde, `< 80%` amarelo, `>= 80%` vermelho) e atualização em background com cache de 60s via `agy usage`.
