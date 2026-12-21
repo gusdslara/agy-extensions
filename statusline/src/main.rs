@@ -3,14 +3,16 @@
 //!
 //! Uso:
 //!   agy-statusline                  barra ANSI para terminal atual
-//!   agy-statusline --tmux [...]     barra formatada para tmux status-right (muda por sessão/pane)
+//!   agy-statusline --statusline     linha dentro do próprio agy (lê no stdin o JSON que ele envia)
+//!   agy-statusline --tmux [...]     2ª row do tmux, só com um painel do agy em foco
 //!   agy-statusline --watch          painel ao vivo no terminal (atualiza a cada 5s)
-//!   agy-statusline --install        configura ~/.tmux.conf para mostrar a barra no bottom do tmux
+//!   agy-statusline --install        configura o settings.json do agy e, se houver tmux, o ~/.tmux.conf
+//!   agy-statusline --uninstall      desfaz o --install
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -377,6 +379,39 @@ fn get_usage() -> Value {
         spawn_bg(&["--refresh-usage"], &p);
     }
     d.unwrap_or_else(|| json!({}))
+}
+
+/// Epoch -> "2026-12-20 20:23" em GMT-4, o formato que `agy usage` imprime.
+fn local_stamp(epoch: i64) -> String {
+    let t = epoch + TZ_OFF;
+    let (days, sec) = (t.div_euclid(86400), t.rem_euclid(86400));
+    let z = days + 719468;
+    let (era, doe) = (z.div_euclid(146097), z.rem_euclid(146097));
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, sec / 3600, sec % 3600 / 60)
+}
+
+/// Uso a partir do campo `quota` que o agy envia à statusLine. None se ele não trouxer nenhuma janela conhecida.
+fn usage_from_quota(q: &Value) -> Option<Value> {
+    let mut out = json!({"gemini": {}, "claude": {}});
+    let mut any = false;
+    for (bucket, group, win) in [
+        ("gemini-5h", "gemini", "five_hour"),
+        ("gemini-weekly", "gemini", "seven_day"),
+        ("3p-5h", "claude", "five_hour"),
+        ("3p-weekly", "claude", "seven_day"),
+    ] {
+        let Some(rem) = q[bucket]["remaining_fraction"].as_f64() else { continue };
+        let reset = q[bucket]["reset_time"].as_str().and_then(iso_epoch).map(local_stamp).unwrap_or_default();
+        out[group][win] = json!({"used_percentage": ((1.0 - rem) * 100.0).clamp(0.0, 100.0), "reset_local": reset});
+        any = true;
+    }
+    any.then_some(out)
 }
 
 fn format_reset_local(s: &str) -> String {
@@ -1669,12 +1704,23 @@ struct Opts {
     pane_title: Option<String>,
     pane_cwd: Option<String>,
     width_override: Option<usize>,
+    /// Conversa exata, quando conhecida; Some("") = agy aberto sem conversa ainda.
+    conversation: Option<String>,
+    usage: Option<Value>,
 }
 
 fn render(opts: &Opts) -> Vec<String> {
     let sessions = load_agy_sessions();
-    let active = pick_active_session(&sessions, opts.pane_title.as_deref(), opts.pane_cwd.as_deref());
-    let sid = active.map(|s| s.id.as_str()).unwrap_or("nosession");
+    let active = match opts.conversation.as_deref() {
+        Some(id) => sessions.iter().find(|s| s.id == id),
+        None => pick_active_session(&sessions, opts.pane_title.as_deref(), opts.pane_cwd.as_deref()),
+    };
+    let sid = opts
+        .conversation
+        .as_deref()
+        .or_else(|| active.map(|s| s.id.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("nosession");
     let proj = opts
         .pane_cwd
         .clone()
@@ -1693,7 +1739,7 @@ fn render(opts: &Opts) -> Vec<String> {
         cols.saturating_sub(2).max(20)
     };
 
-    let u = get_usage();
+    let u = opts.usage.clone().unwrap_or_else(get_usage);
     let mut segs = usage_segs(&u, width, opts.mode);
 
     let waits = waiting_sessions(&sessions, sid);
@@ -1822,50 +1868,175 @@ fn render(opts: &Opts) -> Vec<String> {
     };
     let lines = [2u8, 1, 0].iter().map(|n| build(*n, nome)).find(|l| l.len() <= base.len()).unwrap_or(base);
     if opts.mode == OutputMode::Tmux {
-        // tmux status-right aceita uma linha; prioriza a primeira linha
+        // a row do tmux tem uma linha só; prioriza a primeira
         vec![lines.into_iter().next().unwrap_or_default()]
     } else {
         lines
     }
 }
 
-fn install_tmux() {
-    let conf = home().join(".tmux.conf");
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "agy-statusline".into());
-    let start_mark = "# >>> agy-extensions: statusline >>>";
-    let end_mark = "# <<< agy-extensions: statusline <<<";
-    // Usa 2 rows na barra inferior do tmux:
-    //   row 0 = barra padrão do tmux ([sessão] janelas %H:%M)
-    //   row 1 = agy-statusline ocupando 100% da largura (ideal para tela vertical/estreita)
-    let block = format!(
-        "{start}\n\
+// ---------- linha dentro do agy (statusLine do settings.json) ----------
+/// Onde fica anotada a conversa aberta em cada painel do tmux. TMUX = "socket,pid,sessão".
+fn pane_file(pane: &str) -> Option<PathBuf> {
+    let t = std::env::var("TMUX").ok()?;
+    let (server, _) = t.rsplit_once(',')?;
+    Some(cache_dir().join("panes").join(format!("{}.json", hash(&format!("{server} {pane}")))))
+}
+
+/// A barra do tmux deste painel está visível e tem a row do agy?
+fn tmux_shows_agy(pane: &str) -> bool {
+    let fmt = "#{status}|#{status-format[1]}";
+    run(&["tmux", "display-message", "-p", "-t", pane, fmt], "/").is_some_and(|o| row_visible(&o))
+}
+fn row_visible(o: &str) -> bool {
+    let (status, format) = o.split_once('|').unwrap_or(("", ""));
+    status.parse::<u8>().is_ok_and(|n| n >= 2) && format.contains("@agy-linha")
+}
+
+/// Chamada pelo próprio agy a cada mudança de estado. No tmux com a row do agy, só anota a conversa do painel e não repete a linha.
+fn statusline() {
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let d: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    let conversation = d["conversation_id"].as_str().unwrap_or("").to_string();
+    if let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty()) {
+        if let Some(f) = pane_file(&pane) {
+            wjson(&f, &json!({"conversation": conversation}));
+        }
+        if tmux_shows_agy(&pane) {
+            return;
+        }
+    }
+    let opts = Opts {
+        mode: OutputMode::Ansi,
+        pane_title: None,
+        pane_cwd: d["workspace"]["project_dir"].as_str().or(d["cwd"].as_str()).map(String::from),
+        width_override: d["terminal_width"].as_u64().map(|n| n as usize).filter(|n| *n > 0),
+        conversation: Some(conversation),
+        usage: usage_from_quota(&d["quota"]),
+    };
+    println!("{}", render(&opts).join("\n"));
+}
+
+// ---------- instalação ----------
+const START_MARK: &str = "# >>> agy-extensions: statusline >>>";
+const END_MARK: &str = "# <<< agy-extensions: statusline <<<";
+
+fn tmux_conf() -> PathBuf {
+    let (a, b) = (home().join(".tmux.conf"), home().join(".config/tmux/tmux.conf"));
+    if !a.exists() && b.exists() { b } else { a }
+}
+
+/// Row 0 = barra padrão do tmux (outras extensões podem usá-la); row 1 = agy, só com um painel dele em foco.
+/// `#{q:}` protege título e pasta, que vêm de fora, ao passar pelo shell.
+fn tmux_block(exe: &str) -> String {
+    format!(
+        "{START_MARK}\n\
+# Segunda linha da barra: uso e sessão do agy, só quando o painel em foco é um agy. Nos outros ela fica vazia.\n\
+if-shell -F '#{{m:*agy-statusline*,#{{status-right}}}}' 'set -gu status-right'\n\
 set -g status 2\n\
 set -g status-interval 5\n\
-set -gu status-right\n\
-set -g status-format[1] '#[fill={bg},bg={bg},fg={fg},align=left]#({exe} --tmux --title \"#{{pane_title}}\" --cwd \"#{{pane_current_path}}\" --width \"#{{client_width}}\")'\n\
-{end}\n",
-        start = start_mark,
-        bg = TMUX_BG,
-        fg = TMUX_FG,
-        exe = exe,
-        end = end_mark
-    );
+set -g @agy-linha '#[fill={TMUX_BG},bg={TMUX_BG},fg={TMUX_FG},align=left]#({exe} --tmux --pane=#{{pane_id}} --title=#{{q:pane_title}} --cwd=#{{q:pane_current_path}} --width=#{{client_width}})'\n\
+set -g status-format[1] '#{{?#{{==:#{{pane_current_command}},agy}},#{{E:@agy-linha}},#[fill=default#,bg=default]}}'\n\
+{END_MARK}\n"
+    )
+}
 
+fn without_block(conf: &str) -> String {
+    let (Some(a), Some(b)) = (conf.find(START_MARK), conf.find(END_MARK)) else { return conf.to_string() };
+    let end = b + END_MARK.len();
+    let end = if conf[end..].starts_with('\n') { end + 1 } else { end };
+    format!("{}{}", &conf[..a], &conf[end..])
+}
+fn with_block(conf: &str, block: &str) -> String {
+    if let (Some(a), Some(_)) = (conf.find(START_MARK), conf.find(END_MARK)) {
+        let rest = without_block(conf);
+        return format!("{}{}{}", &rest[..a], block, &rest[a..]);
+    }
+    let sep = if conf.is_empty() || conf.ends_with('\n') { "" } else { "\n" };
+    format!("{conf}{sep}{block}")
+}
+
+/// Aplica comandos no tmux aberto, se houver, sem reler o resto do ~/.tmux.conf.
+fn tmux_apply(commands: &str) {
+    if run(&["tmux", "list-sessions"], "/").is_none() {
+        return;
+    }
+    let Ok(mut child) = Command::new("tmux").args(["source-file", "-"]).stdin(Stdio::piped()).spawn() else { return };
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(commands.as_bytes());
+    }
+    if child.wait().is_ok_and(|s| s.success()) {
+        println!("Já vale no tmux aberto.");
+    }
+}
+
+fn install_tmux(exe: &str) {
+    if run(&["tmux", "-V"], "/").is_none() {
+        println!("Sem tmux: a linha aparece só dentro do agy.");
+        return;
+    }
+    let conf = tmux_conf();
+    let block = tmux_block(exe);
     let existing = fs::read_to_string(&conf).unwrap_or_default();
-    let updated = if let (Some(a), Some(b)) = (existing.find(start_mark), existing.find(end_mark)) {
-        let after = b + end_mark.len();
-        let after = if existing[after..].starts_with('\n') { after + 1 } else { after };
-        format!("{}{}{}", &existing[..a], block, &existing[after..])
-    } else if existing.is_empty() || existing.ends_with('\n') {
-        format!("{}{}", existing, block)
-    } else {
-        format!("{}\n{}", existing, block)
+    fs::write(&conf, with_block(&existing, &block)).expect("falha ao gravar o tmux.conf");
+    println!("Barra do tmux configurada em {}", conf.display());
+    tmux_apply(&block);
+}
+
+/// None = settings.json existe e não é um JSON válido: não mexer.
+fn read_settings(path: &Path) -> Option<Value> {
+    match fs::read_to_string(path) {
+        Ok(t) if !t.trim().is_empty() => serde_json::from_str::<Value>(&t).ok().filter(Value::is_object),
+        _ => Some(json!({})),
+    }
+}
+fn is_ours(s: &Value) -> bool {
+    s["statusLine"]["command"].as_str().is_some_and(|c| c.contains("agy-statusline"))
+}
+fn write_settings(path: &Path, s: &Value) {
+    if let Some(d) = path.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    fs::write(path, serde_json::to_string_pretty(s).unwrap() + "\n").expect("falha ao gravar settings.json");
+}
+
+fn install_agy(exe: &str) {
+    let path = agy_dir().join("settings.json");
+    let Some(mut s) = read_settings(&path) else {
+        eprintln!("{} não é um JSON válido. Nada foi alterado nele.", path.display());
+        return;
     };
-    fs::write(&conf, updated).expect("falha ao gravar ~/.tmux.conf");
-    println!("statusline do agy configurada em {}", conf.display());
-    if std::env::var("TMUX").is_ok() {
-        let _ = Command::new("tmux").args(["source-file", conf.to_str().unwrap_or("")]).status();
-        println!("tmux recarregado.");
+    if s["statusLine"]["command"].as_str().is_some_and(|c| !c.is_empty()) && !is_ours(&s) {
+        println!("O agy já tem outra statusLine em {}. Nada foi alterado nela.", path.display());
+        return;
+    }
+    s["statusLine"] = json!({"type": "command", "command": format!("{exe} --statusline"), "stack_with_default": true});
+    write_settings(&path, &s);
+    println!("statusLine do agy configurada em {} (vale nos próximos agy abertos)", path.display());
+}
+
+fn install() {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "agy-statusline".into());
+    install_agy(&exe);
+    install_tmux(&exe);
+}
+
+fn uninstall() {
+    let path = agy_dir().join("settings.json");
+    if let Some(mut s) = read_settings(&path).filter(is_ours) {
+        if let Some(o) = s.as_object_mut() {
+            o.remove("statusLine");
+        }
+        write_settings(&path, &s);
+        println!("statusLine removida de {}", path.display());
+    }
+    let conf = tmux_conf();
+    let existing = fs::read_to_string(&conf).unwrap_or_default();
+    if existing.contains(START_MARK) {
+        fs::write(&conf, without_block(&existing)).expect("falha ao gravar o tmux.conf");
+        println!("Barra removida de {}", conf.display());
+        tmux_apply("set -gu status\nset -gu status-interval\nset -gu status-format[1]\nset -gu @agy-linha\n");
     }
 }
 
@@ -1884,26 +2055,31 @@ fn parse_args(args: &[String]) -> Opts {
         pane_title: None,
         pane_cwd: None,
         width_override: None,
+        conversation: None,
+        usage: None,
     };
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--tmux" => opts.mode = OutputMode::Tmux,
-            "--title" if i + 1 < args.len() => {
-                opts.pane_title = Some(args[i + 1].clone());
-                i += 1;
-            }
-            "--cwd" if i + 1 < args.len() => {
-                opts.pane_cwd = Some(args[i + 1].clone());
-                i += 1;
-            }
-            "--width" if i + 1 < args.len() => {
-                opts.width_override = args[i + 1].parse::<usize>().ok().filter(|w| *w > 0);
-                i += 1;
-            }
-            _ => {}
+    // aceita "--title X" e "--title=X"
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        if name == "--tmux" {
+            opts.mode = OutputMode::Tmux;
+            continue;
         }
-        i += 1;
+        if !["--title", "--cwd", "--width", "--pane"].contains(&name) {
+            continue;
+        }
+        let Some(v) = inline.or_else(|| it.next().cloned()) else { break };
+        match name {
+            "--title" => opts.pane_title = Some(v),
+            "--cwd" => opts.pane_cwd = Some(v),
+            "--width" => opts.width_override = v.parse::<usize>().ok().filter(|w| *w > 0),
+            // a statusLine do agy anotou qual conversa está neste painel
+            _ => opts.conversation = pane_file(&v).and_then(|f| rjson(&f)).and_then(|j| j["conversation"].as_str().map(String::from)),
+        }
     }
     opts
 }
@@ -1917,7 +2093,9 @@ fn main() {
             compute_git(&a[2]);
             let _ = fs::remove_file(git_cache(&a[2]).with_extension("lock"));
         }
-        Some("--install") => install_tmux(),
+        Some("--statusline") => statusline(),
+        Some("--install") => install(),
+        Some("--uninstall") => uninstall(),
         Some("--watch") | Some("-w") => {
             let opts = parse_args(&a);
             watch_loop(&opts);
@@ -1978,5 +2156,51 @@ Claude and GPT models  Five Hour Limit Remaining  80%   2026-12-20 21:00 -04
         assert_eq!(format_model_name("gemini-4-hydrogen-medium"), "Hydrogen (M)");
         assert_eq!(format_model_name("gemini-4-hydrogen-high"), "Hydrogen (H)");
         assert_eq!(format_model_name("gemini-4-neon"), "Neon");
+    }
+
+    #[test]
+    fn quota_payload_to_usage() {
+        let q = json!({"gemini-5h": {"remaining_fraction": 0.75, "reset_time": "2026-12-21T20:31:49Z"}, "3p-weekly": {"remaining_fraction": 1}});
+        let u = usage_from_quota(&q).unwrap();
+        assert_eq!(u["gemini"]["five_hour"]["used_percentage"], 25.0);
+        assert_eq!(u["gemini"]["five_hour"]["reset_local"], "2026-12-21 16:31");
+        assert_eq!(u["claude"]["seven_day"]["used_percentage"], 0.0);
+        assert!(u["claude"]["five_hour"].is_null());
+        assert!(usage_from_quota(&json!({})).is_none());
+        assert!(usage_from_quota(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn local_stamp_crosses_year() {
+        assert_eq!(local_stamp(iso_epoch("2027-01-01T02:00:00Z").unwrap()), "2026-12-31 22:00");
+        assert_eq!(local_stamp(iso_epoch("2028-02-29T12:05:00Z").unwrap()), "2028-02-29 08:05");
+    }
+
+    #[test]
+    fn row_only_counts_when_visible() {
+        assert!(row_visible("2|x #{E:@agy-linha}"));
+        assert!(!row_visible("on|x #{E:@agy-linha}"));
+        assert!(!row_visible("off|x #{E:@agy-linha}"));
+        assert!(!row_visible("2|padrão do tmux"));
+        assert!(!row_visible(""));
+    }
+
+    #[test]
+    fn block_is_replaced_and_removed_in_place() {
+        let block = tmux_block("/x/agy-statusline");
+        let one = with_block("antes", &block);
+        assert!(one.starts_with("antes\n# >>>"));
+        let mid = format!("{one}depois\n");
+        assert_eq!(with_block(&mid, &block), mid);
+        assert_eq!(without_block(&mid), "antes\ndepois\n");
+    }
+
+    #[test]
+    fn args_with_equals_and_empty_title() {
+        let v: Vec<String> = ["x", "--tmux", "--title=", "--cwd=/a b", "--width", "90"].iter().map(|s| s.to_string()).collect();
+        let o = parse_args(&v);
+        assert_eq!(o.pane_title.as_deref(), Some(""));
+        assert_eq!(o.pane_cwd.as_deref(), Some("/a b"));
+        assert_eq!(o.width_override, Some(90));
     }
 }

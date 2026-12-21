@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compila e instala a agy-statusline e configura ~/.tmux.conf
+# Compila e instala a agy-statusline e configura o agy e, se houver, o tmux
 set -e
 cd "$(dirname "$0")"
 mkdir -p "$HOME/.local/bin"
