@@ -7,6 +7,7 @@ Extensões para o **Antigravity CLI (`agy`)**, inspiradas no `claudecode-extensi
 | [`statusline`](statusline/) | Barra de status com uso completo (`✦ Gem` e `✻ Ant`, janelas `5h` e `7d`), ícones circulares de progresso, sessões aguardando, e repos/branches/PRs da sessão ativa. Funciona com e sem tmux |
 | [`ctrl-delete`](ctrl-delete/) | `Ctrl+Delete` apaga a palavra à frente no `agy` (via tmux) |
 | [`ctrl-backspace`](ctrl-backspace/) | `Ctrl+Backspace` apaga a palavra atrás no `agy` (via tmux) |
+| [`ctrl-apagar-direto`](ctrl-apagar-direto/) | `Ctrl+Backspace` apaga a palavra atrás no `agy` aberto direto no terminal, sem tmux (`Ctrl+Delete` o `agy` já faz sozinho) |
 
 ## Destaques da `statusline`
 
@@ -30,13 +31,21 @@ sh install.sh
 
 Requisitos: `rust` (`cargo`), `git`, `sqlite3`, `gh` (opcional, para PRs) e `tmux` (para a barra inferior dinâmica e atalhos).
 
+## Atalhos sem tmux
+
+A maioria dos terminais envia `^H` no `Ctrl+Backspace`, e o `agy` lê como Backspace comum. O `ctrl-apagar-direto` instala o `agy-teclas`, que fica entre o terminal e o `agy` e troca só essa tecla.
+
+- Ele entra por uma função `agy` no `~/.bashrc` e no `~/.zshrc` (os que existirem). Dentro do `tmux`, ou sem terminal, ele só executa o `agy`.
+- Para abrir uma vez sem ele: `command agy`. Para remover: `sh ctrl-apagar-direto/install.sh --uninstall`.
+- `Ctrl+H` também passa a apagar a palavra, porque o terminal envia o mesmo código.
+
 ## Junto com o Claude Code
 
 Pode ser usado com o [claudecode-extensions](https://github.com/Chatpolos/claudecode-extensions) (statusline 0.7.0 ou mais nova), em qualquer ordem de instalação:
 
 - **No `tmux`**, o Claude usa a primeira linha da barra e o `agy` a segunda, cada um só com o próprio painel em foco.
 - **Sem `tmux`**, cada um mostra a linha dentro do próprio programa.
-- `Ctrl+Delete` e `Ctrl+Backspace` de qualquer um dos pacotes valem para os dois programas. Remover um não quebra o outro.
+- No `tmux`, `Ctrl+Delete` e `Ctrl+Backspace` de qualquer um dos pacotes valem para os dois programas. Remover um não quebra o outro.
 
 ## Uso manual da `agy-statusline`
 

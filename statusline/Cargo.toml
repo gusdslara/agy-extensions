@@ -3,6 +3,14 @@ name = "agy-statusline"
 version = "0.2.0"
 edition = "2021"
 
+[[bin]]
+name = "agy-statusline"
+path = "src/main.rs"
+
+[[bin]]
+name = "agy-teclas"
+path = "src/bin/agy-teclas.rs"
+
 [dependencies]
 serde_json = "1"
 

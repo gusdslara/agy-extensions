@@ -18,6 +18,7 @@ if [ $# -gt 0 ]; then
   for e in "$@"; do instala "$e"; done
 else
   instala statusline
+  instala ctrl-apagar-direto
   if command -v tmux >/dev/null 2>&1; then
     instala ctrl-delete
     instala ctrl-backspace
