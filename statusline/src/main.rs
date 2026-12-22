@@ -20,9 +20,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const TZ_OFF: i64 = -4 * 3600; // GMT-4
 const USAGE_TTL: f64 = 60.0; // segundos entre consultas a `agy usage`
+const USAGE_MAX_AGE: f64 = 600.0; // depois disso o número só aparece se a conta dele for conhecida, e com a idade
 const PR_TTL: f64 = 60.0; // segundos entre consultas ao GitHub
 const FALLBACK_COLS: usize = 100;
 const TITLE_MAX: usize = 28;
+const WAITS_MAX: usize = 3;
+const NAME_SHORT: usize = 14;
 const NAME_MIN: usize = 24;
 const NAME_MAX: usize = 60;
 const IDLE_MAX: f64 = 2.0 * 3600.0;
@@ -119,6 +122,7 @@ struct WinSize {
 }
 extern "C" {
     fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
@@ -251,6 +255,7 @@ fn truncate_vis(s: &str, max: usize, mode: OutputMode) -> String {
     }
 }
 
+#[derive(Clone)]
 struct Seg {
     head: String,
     items: Vec<String>,
@@ -315,120 +320,135 @@ fn find_agy_bin() -> String {
     "agy".into()
 }
 
-/// Faz parse da saída de `agy usage`:
-/// Gemini Models          Weekly Limit Remaining     96%   2026-12-27 15:23 -04
-/// Gemini Models          Five Hour Limit Remaining  93%   2026-12-20 20:23 -04
-fn parse_agy_usage(out: &str) -> Value {
-    let mut gemini = json!({});
-    let mut claude = json!({});
-    for line in out.lines() {
-        let l = line.trim();
-        let (target, rest) = if let Some(r) = l.strip_prefix("Gemini Models") {
-            (&mut gemini, r.trim())
-        } else if let Some(r) = l.strip_prefix("Claude and GPT models") {
-            (&mut claude, r.trim())
-        } else {
-            continue;
-        };
-        let win = if rest.contains("Five Hour Limit") {
-            "five_hour"
-        } else if rest.contains("Weekly Limit") {
-            "seven_day"
-        } else {
-            continue;
-        };
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        let Some(pct_idx) = tokens.iter().position(|t| t.ends_with('%')) else { continue };
-        let Ok(rem) = tokens[pct_idx].trim_end_matches('%').parse::<f64>() else { continue };
-        let used = (100.0 - rem).clamp(0.0, 100.0);
-        let reset_str = if pct_idx + 2 < tokens.len() {
-            format!("{} {}", tokens[pct_idx + 1], tokens[pct_idx + 2])
-        } else {
-            String::new()
-        };
-        target[win] = json!({
-            "used_percentage": used,
-            "remaining_percentage": rem,
-            "reset_local": reset_str,
-        });
+/// Cotas de `agy usage --json`, no mesmo formato do campo `quota` da statusLine: {"gemini-weekly": {...}}.
+/// Vazio = o plano não tem cota medida. None = a consulta falhou.
+fn parse_agy_usage(out: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(out).ok()?;
+    if v["status"] != "SUCCESS" {
+        return None;
     }
-    json!({
-        "ts": now(),
-        "gemini": gemini,
-        "claude": claude,
-    })
+    let data = v["command"]["data"].as_object()?;
+    let mut quota = json!({});
+    for g in data.get("groups").and_then(|g| g.as_array()).into_iter().flatten() {
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            if let Some(id) = b["id"].as_str() {
+                quota[id] = b.clone();
+            }
+        }
+    }
+    Some(quota)
+}
+
+/// Conta como hash: o e-mail nunca vai para o disco.
+fn account_id(email: &str) -> Option<String> {
+    let e = email.trim().to_lowercase();
+    if e.is_empty() { None } else { Some(hash(&e)) }
+}
+/// `agy usage --json` não diz a conta; o log da mesma consulta diz.
+fn account_from_log(log: &str) -> Option<String> {
+    let (_, rest) = log.rsplit_once("authenticated successfully as ")?;
+    account_id(rest.lines().next()?)
+}
+/// Hora do último login. O agy regrava este arquivo (vazio) ao entrar numa conta.
+fn login_time() -> f64 {
+    agy_dir()
+        .parent()
+        .and_then(|d| fs::metadata(d.join("antigravity-unified-session")).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+fn ts(v: &Value) -> f64 {
+    v["ts"].as_f64().unwrap_or(0.0)
+}
+
+/// Uso que pode ser mostrado: medido depois do último login e, se antigo, só com a conta conhecida.
+fn valid_usage(d: Option<Value>, now: f64, login: f64) -> Option<Value> {
+    d.filter(|v| ts(v) >= login)
+        .filter(|v| (v["quota"].is_object() && v["account"].is_string()) || now - ts(v) <= USAGE_MAX_AGE)
+        .filter(|v| v["quota"].is_object() || v["error"] == true)
+}
+
+/// O mais novo entre o cache geral e o que o agy deste painel informou.
+/// Se o painel mudou de conta e ainda não tem cota, o número do cache é da conta anterior: não vale.
+fn best_usage(cache: Option<Value>, pane: Option<Value>, now: f64, login: f64) -> Option<Value> {
+    let cache = valid_usage(cache, now, login);
+    let Some(pane) = pane.filter(|p| p["account"].is_string() && ts(p) >= login) else { return cache };
+    let measured = cache.as_ref().filter(|c| c["quota"].is_object());
+    if measured.is_some_and(|c| ts(c) >= ts(&pane)) {
+        return cache;
+    }
+    if pane["quota"].is_object() {
+        return Some(pane);
+    }
+    cache.filter(|c| c["quota"].is_null() || c["account"] == pane["account"])
+}
+
+/// Anotação do painel: conversa, conta e cota informadas pelo agy.
+/// Ele repete a mesma cota a cada mudança de estado, então `ts` é de quando ela mudou.
+fn pane_note(prev: Option<Value>, d: &Value, now: f64) -> Value {
+    let mut note = json!({"conversation": d["conversation_id"].as_str().unwrap_or("")});
+    let Some(account) = d["email"].as_str().and_then(account_id) else { return note };
+    note["account"] = json!(account);
+    if let Some(mut quota) = d["quota"].as_object().filter(|q| !q.is_empty()).cloned() {
+        for b in quota.values_mut().filter_map(Value::as_object_mut) {
+            b.remove("reset_in_seconds"); // muda a cada segundo
+        }
+        note["quota"] = Value::Object(quota);
+    }
+    let same = prev.filter(|p| p["account"] == note["account"] && p["quota"] == note["quota"]);
+    note["ts"] = json!(same.map_or(now, |p| ts(&p)));
+    note
 }
 
 fn refresh_usage() {
     let agy = find_agy_bin();
     let cache = usage_cache();
-    if let Some(out) = run(&[&agy, "usage"], "/") {
-        let parsed = parse_agy_usage(&out);
-        if parsed["gemini"]["five_hour"].is_object() || parsed["claude"]["five_hour"].is_object() {
-            wjson(&cache, &parsed);
-        }
+    let log = cache.with_extension("log");
+    let start = now(); // um login durante a consulta invalida o resultado
+    let quota = run(&[&agy, "--log-file", &log.to_string_lossy(), "usage", "--json"], "/").and_then(|out| parse_agy_usage(&out));
+    let account = fs::read(&log).ok().and_then(|b| account_from_log(&String::from_utf8_lossy(&b)));
+    let _ = fs::remove_file(&log);
+    match quota {
+        Some(quota) => wjson(&cache, &json!({"ts": start, "account": account, "quota": quota})),
+        // Falha passageira mantém o último número (e a trava, que adia a próxima tentativa); sem número válido, registra a falha
+        None if valid_usage(rjson(&cache), now(), login_time()).is_some_and(|v| v["quota"].is_object()) => return,
+        None => wjson(&cache, &json!({"ts": now(), "error": true})),
     }
     let _ = fs::remove_file(cache.with_extension("lock"));
 }
 
-fn get_usage() -> Value {
+/// Nunca espera a consulta: devolve o que já se sabe e atualiza em background.
+fn get_usage(pane: Option<Value>) -> Value {
     let p = usage_cache();
-    let d = rjson(&p);
-    let stale = d.as_ref().map(|v| now() - v["ts"].as_f64().unwrap_or(0.0) > USAGE_TTL).unwrap_or(true);
+    let d = best_usage(rjson(&p), pane, now(), login_time());
+    let stale = d.as_ref().map(|v| now() - ts(v) > USAGE_TTL).unwrap_or(true);
     if stale {
         spawn_bg(&["--refresh-usage"], &p);
     }
     d.unwrap_or_else(|| json!({}))
 }
 
-/// Epoch -> "2026-12-20 20:23" em GMT-4, o formato que `agy usage` imprime.
-fn local_stamp(epoch: i64) -> String {
+/// Hora do reset em GMT-4: "16:31" se for hoje, "ter 09:09" se for outro dia.
+fn reset_label(epoch: i64, now: i64) -> String {
     let t = epoch + TZ_OFF;
-    let (days, sec) = (t.div_euclid(86400), t.rem_euclid(86400));
-    let z = days + 719468;
-    let (era, doe) = (z.div_euclid(146097), z.rem_euclid(146097));
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, sec / 3600, sec % 3600 / 60)
-}
-
-/// Uso a partir do campo `quota` que o agy envia à statusLine. None se ele não trouxer nenhuma janela conhecida.
-fn usage_from_quota(q: &Value) -> Option<Value> {
-    let mut out = json!({"gemini": {}, "claude": {}});
-    let mut any = false;
-    for (bucket, group, win) in [
-        ("gemini-5h", "gemini", "five_hour"),
-        ("gemini-weekly", "gemini", "seven_day"),
-        ("3p-5h", "claude", "five_hour"),
-        ("3p-weekly", "claude", "seven_day"),
-    ] {
-        let Some(rem) = q[bucket]["remaining_fraction"].as_f64() else { continue };
-        let reset = q[bucket]["reset_time"].as_str().and_then(iso_epoch).map(local_stamp).unwrap_or_default();
-        out[group][win] = json!({"used_percentage": ((1.0 - rem) * 100.0).clamp(0.0, 100.0), "reset_local": reset});
-        any = true;
-    }
-    any.then_some(out)
-}
-
-fn format_reset_local(s: &str) -> String {
-    // "2026-12-20 20:23"
-    if s.len() < 16 {
-        return String::new();
-    }
-    let Some(epoch) = iso_epoch(&format!("{}T{}:00Z", &s[0..10], &s[11..16])) else {
-        return s[11..16].to_string();
-    };
-    let day = epoch.div_euclid(86400);
-    let today = (now() as i64 + TZ_OFF).div_euclid(86400);
-    let hm = &s[11..16];
-    if day == today {
-        hm.to_string()
+    let (day, sec) = (t.div_euclid(86400), t.rem_euclid(86400));
+    let hm = format!("{:02}:{:02}", sec / 3600, sec % 3600 / 60);
+    if day == (now + TZ_OFF).div_euclid(86400) {
+        hm
     } else {
         format!("{} {}", DIAS[(day + 3).rem_euclid(7) as usize], hm)
+    }
+}
+
+/// "gemini-5h" -> grupo "gemini", janela "5h" e a posição dela na linha (da mais curta para a mais longa).
+fn split_bucket(id: &str) -> (&str, &str, usize) {
+    let (group, win) = id.rsplit_once('-').unwrap_or((id, ""));
+    match win {
+        "5h" => (group, "5h", 0),
+        "daily" => (group, "1d", 1),
+        "weekly" => (group, "7d", 2),
+        "monthly" => (group, "30d", 3),
+        _ => (group, win, 4),
     }
 }
 
@@ -448,45 +468,70 @@ fn circle_icon(pct: f64) -> &'static str {
     }
 }
 
+/// Mostra só os grupos e janelas que o plano da conta tem.
 fn usage_segs(u: &Value, width: usize, mode: OutputMode) -> Vec<Seg> {
-    let groups: [(&str, &str, &str, Rgb); 2] = [
-        ("gemini", "✦ Gem", "✦ Gemini", BLUE),
-        ("claude", "✻ Ant", "✻ Anthropic", ORANGE),
-    ];
-    let mut all_items = vec![];
     let show_reset = width >= 68;
-    let show_all_resets = width >= 95;
-
-    for (gkey, short_lbl, long_lbl, gcolor) in groups {
-        let glabel = if width >= 95 { long_lbl } else { short_lbl };
-        let g = &u[gkey];
-        let mut parts = vec![];
-        for (wkey, wlabel) in [("five_hour", "5h"), ("seven_day", "7d")] {
-            let w = &g[wkey];
-            let Some(pct) = w["used_percentage"].as_f64() else { continue };
-            let col = if pct < 50.0 { GREEN } else if pct < 80.0 { YELLOW } else { RED };
-            let icon = circle_icon(pct);
-            let mut s = c(mode, GRAY, &format!("{} ", wlabel))
-                + &c(mode, col, &format!("{}{}%", icon, pct.round() as i64));
-            if show_reset && (show_all_resets || wkey == "five_hour") {
-                if let Some(rl) = w["reset_local"].as_str().filter(|x| !x.is_empty()) {
-                    let lbl = format_reset_local(rl);
-                    if !lbl.is_empty() {
-                        s += &c(mode, GRAY, &format!(" ↻{}", lbl));
-                    }
+    let wide = width >= 95;
+    // (ordem do grupo, grupo) -> [(ordem da janela, texto)]
+    let mut groups: BTreeMap<(usize, &str), Vec<(usize, &str, &Value)>> = BTreeMap::new();
+    for (id, b) in u["quota"].as_object().into_iter().flatten() {
+        let (group, win, order) = split_bucket(id);
+        let gorder = match group {
+            "gemini" => 0,
+            "3p" => 1,
+            _ => 2,
+        };
+        groups.entry((gorder, group)).or_default().push((order, win, b));
+    }
+    let mut all_items = vec![];
+    for ((_, group), mut wins) in groups {
+        wins.sort_by_key(|(order, win, _)| (*order, *win));
+        let (label, gcolor) = match group {
+            "gemini" => (if wide { "✦ Gemini" } else { "✦ Gem" }, BLUE),
+            "3p" => (if wide { "✻ Anthropic" } else { "✻ Ant" }, ORANGE),
+            other => (other, GRAY),
+        };
+        let mut parts: Vec<String> = vec![];
+        for (_, win, b) in wins {
+            let rem = b["remaining_fraction"].as_f64();
+            let value = if let Some(rem) = rem {
+                let pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                let col = if pct < 50.0 { GREEN } else if pct < 80.0 { YELLOW } else { RED };
+                c(mode, col, &format!("{}{}%", circle_icon(pct), pct.round() as i64))
+            } else if let Some(n) = b["remaining_amount"].as_i64().or_else(|| b["remaining_amount"].as_str()?.parse().ok()) {
+                // cota contada em unidades, sem porcentagem
+                c(mode, if n > 0 { GREEN } else { RED }, &format!("restam {}", n))
+            } else {
+                continue;
+            };
+            let mut s = if win.is_empty() { value } else { c(mode, GRAY, &format!("{} ", win)) + &value };
+            // Cota intacta: a janela ainda não começou e o reset anda junto com o relógio
+            if show_reset && (wide || parts.is_empty()) && rem != Some(1.0) {
+                if let Some(t) = b["reset_time"].as_str().and_then(iso_epoch) {
+                    s += &c(mode, GRAY, &format!(" ↻{}", reset_label(t, now() as i64)));
                 }
             }
             parts.push(s);
         }
         if !parts.is_empty() {
-            all_items.push(c(mode, gcolor, &format!("{} ", glabel)) + &parts.join(" "));
+            all_items.push(c(mode, gcolor, &format!("{} ", label)) + &parts.join(" "));
         }
     }
+    if !all_items.is_empty() && u["ts"].is_number() && now() - ts(u) > USAGE_MAX_AGE {
+        all_items.insert(0, c(mode, GRAY, &ago(now() - ts(u))));
+    }
     if all_items.is_empty() {
-        all_items.push(c(mode, GRAY, "uso: carregando…"));
+        let msg = match u["quota"].as_object() {
+            Some(q) if q.is_empty() => "uso: plano sem cota medida",
+            Some(_) => "uso: indisponível",
+            None if u["error"] == true => "uso: indisponível",
+            None => "uso: carregando…",
+        };
+        all_items.push(c(mode, GRAY, msg));
     }
     vec![Seg { head: String::new(), items: all_items, isep: c(mode, GRAY, " · ") }]
 }
+
 
 // ---------- git direto nos arquivos ----------
 fn toplevel(p: &Path) -> Option<String> {
@@ -570,7 +615,7 @@ fn is_slug(k: &str) -> bool {
 fn git_cache(repo: &str) -> PathBuf {
     cache_dir().join(format!("git-{}.json", hash(repo)))
 }
-fn compute_git(repo: &str) -> Value {
+fn compute_git(repo: &str) {
     let branch = run(&["git", "symbolic-ref", "--short", "HEAD"], repo)
         .or_else(|| run(&["git", "rev-parse", "--short", "HEAD"], repo))
         .unwrap_or("?".into());
@@ -579,7 +624,6 @@ fn compute_git(repo: &str) -> Value {
         .unwrap_or(0);
     let v = json!({"ts": now(), "branch": branch, "dirty": dirty});
     wjson(&git_cache(repo), &v);
-    v
 }
 fn git_info(repo: &str) -> (String, usize) {
     let p = git_cache(repo);
@@ -590,7 +634,10 @@ fn git_info(repo: &str) -> (String, usize) {
             }
             v
         }
-        None => compute_git(repo),
+        None => {
+            spawn_bg(&["--git", repo], &p);
+            json!({})
+        }
     };
     let branch = head_branch(repo).unwrap_or_else(|| v["branch"].as_str().unwrap_or("?").to_string());
     (branch, v["dirty"].as_u64().unwrap_or(0) as usize)
@@ -1436,80 +1483,110 @@ fn pr_seg(prs: &[(String, Value)], nivel: u8, mode: OutputMode) -> Seg {
 }
 
 // ---------- sessões do agy (ativa + esperando) ----------
-#[derive(Clone, Debug)]
-struct AgySession {
-    id: String,
-    title: String,
-    status: String,
-    last_modified_epoch: f64,
-    workspace: String,
-    has_presence: bool,
+/// Pai e nome do processo. Sem /proc (macOS), pergunta ao ps.
+fn parent(pid: i32) -> Option<(i32, String)> {
+    let (ppid, name) = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(st) => {
+            let (head, tail) = st.rsplit_once(')')?;
+            (tail.split_whitespace().nth(1)?.parse().ok()?, head.split_once('(')?.1.to_string())
+        }
+        Err(_) => {
+            let out = run(&["ps", "-o", "ppid=,comm=", "-p", &pid.to_string()], "/")?;
+            let (p, n) = out.trim().split_once(char::is_whitespace)?;
+            (p.parse().ok()?, n.trim().rsplit('/').next()?.to_string())
+        }
+    };
+    Some((ppid, name))
+}
+/// O agy que chamou a statusLine. None = ele já substituiu esta chamada por outra: mata o shell e este processo fica órfão,
+/// com o systemd como pai.
+fn agy_pid(mut pid: i32, parent: impl Fn(i32) -> Option<(i32, String)>) -> Option<i32> {
+    while pid > 1 {
+        let (up, name) = parent(pid)?;
+        if name == "agy" {
+            return Some(pid);
+        }
+        pid = up;
+    }
+    None
+}
+fn proc_start(pid: i32) -> Option<String> {
+    let st = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    st.rsplit_once(')')?.1.split_whitespace().nth(19).map(String::from)
+}
+/// O agy não avisa quando fecha. No Linux confere também a hora de início, porque o pid pode ser reaproveitado.
+fn alive(pid: i32, start: Option<&str>) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if Path::new("/proc/self/stat").exists() {
+        return proc_start(pid).is_some_and(|s| start.is_none_or(|x| x == s));
+    }
+    // SAFETY: sinal 0 só consulta se o processo existe, não envia nada.
+    unsafe { kill(pid, 0) == 0 }
 }
 
-fn parse_sqlite_ts(s: &str) -> Option<f64> {
-    // "2026-12-20 20:50:04.793279457+00:00" -> epoch
-    if s.len() < 19 {
+/// Um arquivo por agy aberto, com o último estado que ele informou à statusLine.
+fn open_dir() -> PathBuf {
+    cache_dir().join("abertos")
+}
+/// None = chegou atrasada: o agy chama a statusLine várias vezes seguidas, e a mais antiga pode terminar por último.
+fn open_note(prev: Option<Value>, d: &Value, at: f64) -> Option<Value> {
+    let prev = prev.unwrap_or_else(|| json!({}));
+    if prev["at"].as_f64().is_some_and(|p| p > at) {
         return None;
     }
-    let iso = format!("{}T{}Z", &s[0..10], &s[11..19]);
-    iso_epoch(&iso).map(|e| e as f64)
+    let state = d["agent_state"].as_str().unwrap_or("");
+    let mut n = json!({
+        "at": at,
+        "conversation": d["conversation_id"].as_str().unwrap_or(""),
+        "title": d["conversation_title"].as_str().unwrap_or(""),
+        "state": state,
+        "confirm": d["tool_confirmation_pending"].as_bool() == Some(true),
+        "transcript": d["transcript_path"].as_str().unwrap_or(""),
+        "cwd": d["workspace"]["project_dir"].as_str().or(d["cwd"].as_str()).unwrap_or(""),
+    });
+    let same = |k: &str| prev[k] == n[k];
+    let since = if same("conversation") && same("state") && same("confirm") { prev["since"].as_f64().unwrap_or(at) } else { at };
+    // conversa antiga só reaberta não acabou de responder
+    let worked = ["working", "tool_use"].contains(&state) || same("conversation") && prev["worked"] == true;
+    n["since"] = json!(since);
+    n["worked"] = json!(worked);
+    Some(n)
 }
-
-fn load_agy_sessions() -> Vec<AgySession> {
-    let db = agy_dir().join("conversation_summaries.db");
-    if !db.exists() {
-        return vec![];
+fn record_open(d: &Value, at: f64) {
+    let Some(pid) = agy_pid(std::process::id() as i32, parent) else { return };
+    let f = open_dir().join(format!("{pid}.json"));
+    let start = proc_start(pid);
+    let prev = rjson(&f).filter(|p| p["start"].as_str() == start.as_deref());
+    if let Some(mut n) = open_note(prev, d, at) {
+        n["pid"] = json!(pid);
+        n["start"] = json!(start);
+        wjson(&f, &n);
     }
-    let presence_dir = agy_dir().join("presence");
-    let mut active_locks = BTreeSet::new();
-    if let Ok(rd) = fs::read_dir(&presence_dir) {
-        for e in rd.flatten() {
-            if let Some(name) = e.path().file_stem().and_then(|s| s.to_str()) {
-                active_locks.insert(name.to_string());
-            }
-        }
-    }
-    let sql = "SELECT conversation_id, title, status, last_modified_time, workspace_uris FROM conversation_summaries WHERE parent_conversation_id = '' ORDER BY last_modified_time DESC LIMIT 20;";
-    let Some(out) = run(&["sqlite3", "-readonly", "-json", db.to_str().unwrap_or(""), sql], "/") else {
-        return vec![];
-    };
-    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&out) else {
-        return vec![];
-    };
-    let mut res = vec![];
-    for r in rows {
-        let id = r["conversation_id"].as_str().unwrap_or("").to_string();
-        if id.is_empty() {
+}
+fn load_open() -> Vec<Value> {
+    let mut open = vec![];
+    for e in fs::read_dir(open_dir()).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "json") {
             continue;
         }
-        let title = r["title"].as_str().unwrap_or("").trim().to_string();
-        let status = r["status"].as_str().unwrap_or("").to_string();
-        let ts = r["last_modified_time"].as_str().and_then(parse_sqlite_ts).unwrap_or(0.0);
-        let ws = serde_json::from_str::<Value>(r["workspace_uris"].as_str().unwrap_or("[]"))
-            .ok()
-            .and_then(|a| a.as_array()?.first()?.as_str().map(|s| s.strip_prefix("file://").unwrap_or(s).to_string()))
-            .unwrap_or_default();
-        let has_presence = active_locks.contains(&id);
-        res.push(AgySession { id, title, status, last_modified_epoch: ts, workspace: ws, has_presence });
+        let Some(n) = rjson(&p) else { continue };
+        if alive(n["pid"].as_i64().unwrap_or(0) as i32, n["start"].as_str()) {
+            open.push(n);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
     }
-    res
+    open
 }
 
-fn pick_active_session<'a>(sessions: &'a [AgySession], pane_title: Option<&str>, pane_cwd: Option<&str>) -> Option<&'a AgySession> {
-    if let Some(t) = pane_title {
-        // Ex.: "Antigravity CLI · Git Authentication Setup"
-        if let Some(clean) = t.strip_prefix("Antigravity CLI · ").map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(s) = sessions.iter().find(|s| s.title == clean) {
-                return Some(s);
-            }
-        }
-    }
-    if let Some(cwd) = pane_cwd.filter(|s| !s.is_empty()) {
-        if let Some(s) = sessions.iter().find(|s| s.has_presence && !s.workspace.is_empty() && (cwd == s.workspace || cwd.starts_with(&s.workspace))) {
-            return Some(s);
-        }
-    }
-    sessions.iter().find(|s| s.has_presence).or_else(|| sessions.first())
+/// Sem saber a conversa do painel, procura um agy aberto pelo título ou pela pasta.
+fn pick_open<'a>(open: &'a [Value], title: Option<&str>, cwd: Option<&str>) -> Option<&'a Value> {
+    let title = title.and_then(|t| t.strip_prefix("Antigravity CLI · ")).map(str::trim).filter(|t| !t.is_empty());
+    let by = |k: &str, v: Option<&str>| open.iter().find(|n| v.is_some_and(|v| !v.is_empty() && n[k] == v));
+    by("title", title).or_else(|| by("cwd", cwd))
 }
 
 fn ago(secs: f64) -> String {
@@ -1517,7 +1594,6 @@ fn ago(secs: f64) -> String {
     if m < 1 { "agora".into() } else if m < 60 { format!("há {} min", m) } else { format!("há {}h{:02}", m / 60, m % 60) }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Fim {
     Pergunta,
@@ -1572,29 +1648,49 @@ fn classify(text: &str) -> Fim {
     if PEDIDOS.iter().any(|x| low.contains(x)) { Fim::Pedido } else { Fim::Concluiu }
 }
 
-fn agy_session_ending(sid: &str) -> Option<Fim> {
-    let p = transcript_path(sid);
-    let mut fh = fs::File::open(p).ok()?;
-    let size = fh.metadata().ok()?.len();
-    fh.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES))).ok()?;
-    let mut buf = Vec::new();
-    fh.read_to_end(&mut buf).ok()?;
-    let tail = String::from_utf8_lossy(&buf);
+/// O que diz o fim da conversa.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Ultimo {
+    /// Pergunta com opções na tela, ainda sem resposta.
+    Opcoes,
+    Fim(Fim),
+}
+/// Percorre a conversa do fim para o começo até achar o último passo. None = não deu para saber.
+fn last_step(tail: &str) -> Option<Ultimo> {
     for line in tail.lines().rev() {
         let Ok(m) = serde_json::from_str::<Value>(line) else { continue };
-        match m["type"].as_str() {
-            Some("PLANNER_RESPONSE") => {
-                if let Some(txt) = m["content"].as_str().filter(|s| !s.trim().is_empty()) {
-                    return Some(classify(txt));
+        let kind = m["type"].as_str().unwrap_or("");
+        if m["status"] == "CANCELED" {
+            return Some(Ultimo::Fim(Fim::Interrompida));
+        }
+        match kind {
+            "PLANNER_RESPONSE" => {
+                if m["tool_calls"].as_array().into_iter().flatten().any(|t| t["name"] == "ask_question") {
+                    return Some(Ultimo::Opcoes);
                 }
+                let txt = m["content"].as_str().filter(|s| !s.trim().is_empty())?;
+                return Some(Ultimo::Fim(classify(txt)));
             }
-            Some("USER_INPUT") => return None,
+            "ERROR_MESSAGE" => return Some(Ultimo::Fim(Fim::Erro)),
+            // interrompida antes de o agy escrever qualquer coisa
+            "USER_INPUT" => return Some(Ultimo::Fim(Fim::Interrompida)),
+            // parou depois de uma ferramenta, sem texto de resposta
+            "GENERIC" => return None,
             _ => {}
         }
     }
     None
 }
+fn read_last_step(transcript: &str) -> Option<Ultimo> {
+    let mut fh = fs::File::open(transcript).ok()?;
+    let size = fh.metadata().ok()?.len();
+    fh.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES))).ok()?;
+    let mut buf = Vec::new();
+    fh.read_to_end(&mut buf).ok()?;
+    last_step(&String::from_utf8_lossy(&buf))
+}
 
+#[derive(Clone, Debug, PartialEq)]
 struct Wait {
     idle: bool,
     done: bool,
@@ -1602,49 +1698,50 @@ struct Wait {
     name: String,
     what: String,
 }
-fn waiting_sessions(sessions: &[AgySession], me_id: &str) -> Vec<Wait> {
+fn waiting_sessions(open: &[Value], me: &str, now: f64, last: impl Fn(&str) -> Option<Ultimo>) -> Vec<Wait> {
     let mut found = vec![];
-    let t_now = now();
-    for s in sessions {
-        if s.id == me_id || s.title.is_empty() {
+    for n in open {
+        let id = n["conversation"].as_str().unwrap_or("");
+        if id.is_empty() || id == me {
             continue;
         }
-        let age = (t_now - s.last_modified_epoch).max(0.0);
-        if age > IDLE_MAX {
+        let age = (now - n["since"].as_f64().unwrap_or(now)).max(0.0);
+        let state = n["state"].as_str().unwrap_or("");
+        let step = || last(n["transcript"].as_str().unwrap_or(""));
+        let blocked = |what: &str| (false, false, what.to_string());
+        let (idle, done, what) = if n["confirm"] == true {
+            blocked("pede permissão")
+        } else if state == "tool_use" && step() == Some(Ultimo::Opcoes) {
+            blocked("fez uma pergunta")
+        } else if age > IDLE_MAX || n["worked"] != true {
             continue;
-        }
-        let is_waiting = s.status.contains("WAITING");
-        let is_idle = s.status.contains("IDLE") && s.has_presence;
-        if !is_waiting && !is_idle {
-            continue;
-        }
-        let fim = if is_idle { agy_session_ending(&s.id) } else { None };
-        let done = matches!(fim, Some(Fim::Concluiu | Fim::Interrompida));
-        let what = if is_waiting {
-            "pede atenção".to_string()
+        } else if state == "reviewing" {
+            (true, false, format!("tem um plano para revisar {}", ago(age)))
+        } else if state == "idle" {
+            let fim = step();
+            let what = match fim {
+                Some(Ultimo::Opcoes | Ultimo::Fim(Fim::Pergunta)) => "fez uma pergunta",
+                Some(Ultimo::Fim(Fim::Pedido)) => "fez um pedido",
+                Some(Ultimo::Fim(Fim::Erro)) => "parou com erro",
+                Some(Ultimo::Fim(Fim::Interrompida)) => "interrompida",
+                Some(Ultimo::Fim(Fim::Concluiu)) => "concluiu",
+                None => "respondeu",
+            };
+            (true, matches!(fim, Some(Ultimo::Fim(Fim::Concluiu | Fim::Interrompida))), format!("{} {}", what, ago(age)))
         } else {
-            format!(
-                "{} {}",
-                match fim {
-                    Some(Fim::Pergunta) => "fez uma pergunta",
-                    Some(Fim::Pedido) => "fez um pedido",
-                    Some(Fim::Erro) => "parou com erro",
-                    Some(Fim::Interrompida) => "interrompida",
-                    Some(Fim::Concluiu) => "concluiu",
-                    None => "respondeu",
-                },
-                ago(age)
-            )
+            continue;
         };
-        found.push(Wait { idle: is_idle, done, age, name: s.title.clone(), what });
+        let name = n["title"].as_str().unwrap_or("").chars().filter(|ch| !ch.is_control()).collect::<String>().trim().to_string();
+        found.push(Wait { idle, done, age, name: if name.is_empty() { "Outra sessão".into() } else { name }, what });
     }
+    // quem está travado vem antes, depois quem perguntou e por último quem só terminou; em cada grupo, o mais recente
     found.sort_by(|a, b| a.done.cmp(&b.done).then(a.idle.cmp(&b.idle)).then(a.age.total_cmp(&b.age)));
     found
 }
-fn waiting_seg(ws: &[Wait], max: usize, mode: OutputMode) -> Seg {
+fn waiting_seg(ws: &[Wait], max: usize, show: usize, mode: OutputMode) -> Seg {
     let mut items: Vec<String> = ws
         .iter()
-        .take(3)
+        .take(show)
         .map(|s| {
             let short = if vis_width(&s.name) > max {
                 let (mut out, mut w) = (String::new(), 0);
@@ -1662,12 +1759,17 @@ fn waiting_seg(ws: &[Wait], max: usize, mode: OutputMode) -> Seg {
             if s.done {
                 return c(mode, GRAY, &format!("✔ {} {}", short, s.what));
             }
-            c(mode, if s.idle { YELLOW } else { RED }, &format!("{} espera por você", short))
+            let cor = if s.idle { YELLOW } else { RED };
+            if mode == OutputMode::Tmux {
+                // a linha é uma só: a cor já diz se a sessão está travada ou espera
+                return c(mode, cor, &format!("{} {}", short, s.what));
+            }
+            c(mode, cor, &format!("{} espera por você", short))
                 + &if s.what.is_empty() { String::new() } else { c(mode, GRAY, &format!(" ({})", s.what)) }
         })
         .collect();
-    if ws.len() > 3 {
-        items.push(c(mode, GRAY, &format!("+{}", ws.len() - 3)));
+    if ws.len() > show {
+        items.push(c(mode, GRAY, &format!("+{}", ws.len() - show)));
     }
     let head = if ws.iter().all(|s| s.done) { String::new() } else { c(mode, YELLOW, "⏳ ") };
     Seg { head, items, isep: c(mode, GRAY, " · ") }
@@ -1706,26 +1808,28 @@ struct Opts {
     width_override: Option<usize>,
     /// Conversa exata, quando conhecida; Some("") = agy aberto sem conversa ainda.
     conversation: Option<String>,
+    /// O que o agy deste painel informou por último (ver `pane_note`).
+    pane: Option<Value>,
     usage: Option<Value>,
 }
 
 fn render(opts: &Opts) -> Vec<String> {
-    let sessions = load_agy_sessions();
+    let open = load_open();
     let active = match opts.conversation.as_deref() {
-        Some(id) => sessions.iter().find(|s| s.id == id),
-        None => pick_active_session(&sessions, opts.pane_title.as_deref(), opts.pane_cwd.as_deref()),
+        Some(id) => open.iter().find(|n| n["conversation"] == id),
+        None => pick_open(&open, opts.pane_title.as_deref(), opts.pane_cwd.as_deref()),
     };
     let sid = opts
         .conversation
         .as_deref()
-        .or_else(|| active.map(|s| s.id.as_str()))
+        .or_else(|| active.and_then(|n| n["conversation"].as_str()))
         .filter(|s| !s.is_empty())
         .unwrap_or("nosession");
     let proj = opts
         .pane_cwd
         .clone()
         .filter(|s| !s.is_empty())
-        .or_else(|| active.map(|s| s.workspace.clone()))
+        .or_else(|| active.and_then(|n| n["cwd"].as_str().map(String::from)))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into()).unwrap_or_default());
 
@@ -1739,10 +1843,10 @@ fn render(opts: &Opts) -> Vec<String> {
         cols.saturating_sub(2).max(20)
     };
 
-    let u = opts.usage.clone().unwrap_or_else(get_usage);
+    let u = opts.usage.clone().unwrap_or_else(|| get_usage(opts.pane.clone()));
     let mut segs = usage_segs(&u, width, opts.mode);
 
-    let waits = waiting_sessions(&sessions, sid);
+    let waits = waiting_sessions(&open, sid, now(), read_last_step);
     let wait_at = segs.len();
 
     let proj_repo = toplevel(Path::new(&proj));
@@ -1846,10 +1950,15 @@ fn render(opts: &Opts) -> Vec<String> {
     let order: Vec<String> = prs.iter().map(|(pre, _)| pre.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     prs.sort_by_key(|(pre, p)| (order.iter().position(|o| o == pre), !is_open(p), -p["n"].as_i64().unwrap_or(0)));
 
+    if opts.mode == OutputMode::Tmux {
+        let compact = usage_segs(&u, COMPACT, opts.mode);
+        let pr = |nivel: u8| (!prs.is_empty()).then(|| pr_seg(&prs, nivel, opts.mode));
+        return vec![fit_row(&segs[..wait_at], &compact, &waits, &segs[wait_at..], &pr, width)];
+    }
     let build = |nivel: u8, nome: usize| -> Vec<String> {
         let mut all: Vec<Seg> = segs.iter().map(|s| Seg { head: s.head.clone(), items: s.items.clone(), isep: s.isep.clone() }).collect();
         if !waits.is_empty() {
-            all.insert(wait_at, waiting_seg(&waits, nome, opts.mode));
+            all.insert(wait_at, waiting_seg(&waits, nome, WAITS_MAX, opts.mode));
         }
         if !prs.is_empty() {
             all.push(pr_seg(&prs, nivel, opts.mode));
@@ -1858,7 +1967,7 @@ fn render(opts: &Opts) -> Vec<String> {
     };
     let base = build(0, NAME_MIN);
     let cabe = |n: usize| {
-        let s = waiting_seg(&waits, n, opts.mode);
+        let s = waiting_seg(&waits, n, WAITS_MAX, opts.mode);
         s.items.iter().all(|i| vis_width(&s.head) + vis_width(i) <= width)
     };
     let nome = if waits.is_empty() {
@@ -1867,12 +1976,52 @@ fn render(opts: &Opts) -> Vec<String> {
         (NAME_MIN..=NAME_MAX).rev().find(|n| cabe(*n) && build(0, *n).len() <= base.len()).unwrap_or(NAME_MIN)
     };
     let lines = [2u8, 1, 0].iter().map(|n| build(*n, nome)).find(|l| l.len() <= base.len()).unwrap_or(base);
-    if opts.mode == OutputMode::Tmux {
-        // a row do tmux tem uma linha só; prioriza a primeira
-        vec![lines.into_iter().next().unwrap_or_default()]
-    } else {
-        lines
+    lines
+}
+
+/// Largura em que `usage_segs` já usa a forma curta.
+const COMPACT: usize = 40;
+/// A row do tmux tem uma linha só. Escolhe a versão mais completa que cabe: primeiro encurtam os nomes das sessões e os PRs,
+/// depois saem as sessões que só terminaram, os PRs e as branches; no fim, das que esperam fica só a mais urgente, com a
+/// contagem das outras. O uso nunca sai.
+fn fit_row(usage: &[Seg], compact: &[Seg], waits: &[Wait], repos: &[Seg], pr: &dyn Fn(u8) -> Option<Seg>, width: usize) -> String {
+    let mode = OutputMode::Tmux;
+    let stuck: Vec<Wait> = waits.iter().filter(|w| !w.done).cloned().collect();
+    let row = |usage: &[Seg], ws: &[Wait], show: usize, name: usize, repos: &[Seg], pr: Option<Seg>| -> Option<String> {
+        let mut all = usage.to_vec();
+        if !ws.is_empty() {
+            all.push(waiting_seg(ws, name, show, mode));
+        }
+        all.extend(repos.iter().cloned());
+        all.extend(pr);
+        let line = layout(&all, 10_000, mode).join("");
+        (vis_width(&line) <= width).then_some(line)
+    };
+    // nomes o mais inteiros possível, se couber ao menos com o menor tamanho
+    let best = |usage: &[Seg], ws: &[Wait], show: usize, lo: usize, repos: &[Seg], pr: Option<Seg>| {
+        let min = row(usage, ws, show, lo, repos, pr.clone())?;
+        if ws.is_empty() {
+            return Some(min);
+        }
+        (lo + 1..=NAME_MAX).rev().find_map(|n| row(usage, ws, show, n, repos, pr.clone())).or(Some(min))
+    };
+    for u in [usage, compact] {
+        for ws in [waits, &stuck[..]] {
+            let full = [(NAME_MIN, 2u8), (NAME_MIN, 1), (NAME_MIN, 0), (NAME_SHORT, 0)];
+            if let Some(l) = full.into_iter().find_map(|(lo, n)| best(u, ws, WAITS_MAX, lo, repos, pr(n))) {
+                return l;
+            }
+        }
+        if let Some(l) = best(u, &stuck, WAITS_MAX, NAME_SHORT, repos, None).or_else(|| best(u, &stuck, WAITS_MAX, NAME_SHORT, &[], None)) {
+            return l;
+        }
     }
+    for show in (1..WAITS_MAX).rev() {
+        if let Some(l) = [usage, compact].into_iter().find_map(|u| best(u, &stuck, show, NAME_SHORT, &[], None)) {
+            return l;
+        }
+    }
+    row(compact, &[], 0, 0, &[], None).unwrap_or_else(|| layout(compact, width, mode).into_iter().next().unwrap_or_default())
 }
 
 // ---------- linha dentro do agy (statusLine do settings.json) ----------
@@ -1895,13 +2044,16 @@ fn row_visible(o: &str) -> bool {
 
 /// Chamada pelo próprio agy a cada mudança de estado. No tmux com a row do agy, só anota a conversa do painel e não repete a linha.
 fn statusline() {
+    let at = now();
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let d: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-    let conversation = d["conversation_id"].as_str().unwrap_or("").to_string();
+    record_open(&d, at);
+    let mut note = pane_note(None, &d, now());
     if let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty()) {
         if let Some(f) = pane_file(&pane) {
-            wjson(&f, &json!({"conversation": conversation}));
+            note = pane_note(rjson(&f), &d, now());
+            wjson(&f, &note);
         }
         if tmux_shows_agy(&pane) {
             return;
@@ -1912,8 +2064,10 @@ fn statusline() {
         pane_title: None,
         pane_cwd: d["workspace"]["project_dir"].as_str().or(d["cwd"].as_str()).map(String::from),
         width_override: d["terminal_width"].as_u64().map(|n| n as usize).filter(|n| *n > 0),
-        conversation: Some(conversation),
-        usage: usage_from_quota(&d["quota"]),
+        conversation: note["conversation"].as_str().map(String::from),
+        pane: Some(note),
+        // sem o campo (agy abrindo ou plano sem cota), vale a consulta a `agy usage`
+        usage: d["quota"].as_object().filter(|q| !q.is_empty()).map(|_| json!({"quota": d["quota"]})),
     };
     println!("{}", render(&opts).join("\n"));
 }
@@ -1927,20 +2081,25 @@ fn tmux_conf() -> PathBuf {
     if !a.exists() && b.exists() { b } else { a }
 }
 
-/// Row 0 = barra padrão do tmux (outras extensões podem usá-la); row 1 = agy, só com um painel dele em foco.
+/// Row 0 = barra padrão do tmux (outras extensões podem usá-la); row 1 = agy com um painel dele em foco e, nos outros,
+/// os avisos do claudecode-extensions (`@claude-avisos`), se instalado. Ele grava o mesmo status-format[1]: mudar só em conjunto.
 /// `#{q:}` protege título e pasta, que vêm de fora, ao passar pelo shell.
 fn tmux_block(exe: &str) -> String {
     format!(
         "{START_MARK}\n\
-# Segunda linha da barra: uso e sessão do agy, só quando o painel em foco é um agy. Nos outros ela fica vazia.\n\
+# Segunda linha da barra: uso e sessão do agy, só quando o painel em foco é um agy. Nos outros ela mostra os avisos do claudecode-extensions, se instalado, ou fica vazia.\n\
 if-shell -F '#{{m:*agy-statusline*,#{{status-right}}}}' 'set -gu status-right'\n\
 set -g status 2\n\
 set -g status-interval 5\n\
 set -g @agy-linha '#[fill={TMUX_BG},bg={TMUX_BG},fg={TMUX_FG},align=left]#({exe} --tmux --pane=#{{pane_id}} --title=#{{q:pane_title}} --cwd=#{{q:pane_current_path}} --width=#{{client_width}})'\n\
-set -g status-format[1] '#{{?#{{==:#{{pane_current_command}},agy}},#{{E:@agy-linha}},#[fill=default#,bg=default]}}'\n\
+set -g status-format[1] '#{{?#{{==:#{{pane_current_command}},agy}},#{{E:@agy-linha}},#[fill=default#,bg=default]#{{E:@claude-avisos}}}}'\n\
 {END_MARK}\n"
     )
 }
+
+/// A segunda linha continua se o claudecode-extensions também a usa.
+const TMUX_UNSET: &str = "set -gu status-interval\nset -gu @agy-linha\n\
+if-shell -F '#{@claude-avisos}' '' 'set -gu status ; set -gu status-format[1]'\n";
 
 fn without_block(conf: &str) -> String {
     let (Some(a), Some(b)) = (conf.find(START_MARK), conf.find(END_MARK)) else { return conf.to_string() };
@@ -2036,7 +2195,7 @@ fn uninstall() {
     if existing.contains(START_MARK) {
         fs::write(&conf, without_block(&existing)).expect("falha ao gravar o tmux.conf");
         println!("Barra removida de {}", conf.display());
-        tmux_apply("set -gu status\nset -gu status-interval\nset -gu status-format[1]\nset -gu @agy-linha\n");
+        tmux_apply(TMUX_UNSET);
     }
 }
 
@@ -2056,6 +2215,7 @@ fn parse_args(args: &[String]) -> Opts {
         pane_cwd: None,
         width_override: None,
         conversation: None,
+        pane: None,
         usage: None,
     };
     // aceita "--title X" e "--title=X"
@@ -2078,7 +2238,10 @@ fn parse_args(args: &[String]) -> Opts {
             "--cwd" => opts.pane_cwd = Some(v),
             "--width" => opts.width_override = v.parse::<usize>().ok().filter(|w| *w > 0),
             // a statusLine do agy anotou qual conversa está neste painel
-            _ => opts.conversation = pane_file(&v).and_then(|f| rjson(&f)).and_then(|j| j["conversation"].as_str().map(String::from)),
+            _ => {
+                opts.pane = pane_file(&v).and_then(|f| rjson(&f));
+                opts.conversation = opts.pane.as_ref().and_then(|j| j["conversation"].as_str().map(String::from));
+            }
         }
     }
     opts
@@ -2112,20 +2275,120 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn usage_line(quota: Value, width: usize) -> String {
+        let s = usage_segs(&json!({"quota": quota}), width, OutputMode::Ansi);
+        let mut plain = String::new();
+        walk_visible(&s[0].items.join(" · "), |t, w| {
+            if w > 0 {
+                plain.push_str(t);
+            }
+            true
+        });
+        plain
+    }
+
+    // Saída real do agy 1.6.2 numa conta "Antigravity Starter Quota"
     #[test]
-    fn parse_usage_output() {
-        let sample = "\
-Quota:
-Gemini Models          Weekly Limit Remaining     96%   2026-12-27 15:23 -04
-Gemini Models          Five Hour Limit Remaining  93%   2026-12-20 20:23 -04
-Claude and GPT models  Weekly Limit Remaining     100%
-Claude and GPT models  Five Hour Limit Remaining  80%   2026-12-20 21:00 -04
-";
-        let v = parse_agy_usage(sample);
-        assert_eq!(v["gemini"]["five_hour"]["used_percentage"].as_f64(), Some(7.0));
-        assert_eq!(v["gemini"]["seven_day"]["used_percentage"].as_f64(), Some(4.0));
-        assert_eq!(v["gemini"]["five_hour"]["reset_local"].as_str(), Some("2026-12-20 20:23"));
-        assert_eq!(v["claude"]["five_hour"]["used_percentage"].as_f64(), Some(20.0));
+    fn starter_quota_has_only_gemini_weekly() {
+        let out = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-29T13:09:47Z"}]}]}}}"#;
+        let line = usage_line(parse_agy_usage(out).unwrap(), 60);
+        assert_eq!(line, "✦ Gem 7d ◔25%");
+    }
+
+    #[test]
+    fn paid_plan_keeps_both_groups_and_windows_in_order() {
+        let q = json!({"3p-5h": {"remaining_fraction": 1}, "3p-weekly": {"remaining_fraction": 0.5},
+            "gemini-5h": {"remaining_fraction": 0.1}, "gemini-weekly": {"remaining_fraction": 1}});
+        assert_eq!(usage_line(q, 60), "✦ Gem 5h ●90% 7d ○0% · ✻ Ant 5h ○0% 7d ◑50%");
+    }
+
+    #[test]
+    fn unknown_counted_and_missing_buckets() {
+        assert_eq!(usage_line(json!({"novo-daily": {"remaining_fraction": 0.5}}), 60), "novo 1d ◑50%");
+        assert_eq!(usage_line(json!({"gemini-weekly": {"remaining_amount": 12}}), 60), "✦ Gem 7d restam 12");
+        assert_eq!(usage_line(json!({"gemini-weekly": {}}), 60), "uso: indisponível");
+        assert_eq!(usage_line(json!({}), 60), "uso: plano sem cota medida");
+    }
+
+    #[test]
+    fn failed_query_is_not_a_plan_without_quota() {
+        assert!(parse_agy_usage("").is_none());
+        assert!(parse_agy_usage(r#"{"status":"ERROR"}"#).is_none());
+        assert!(parse_agy_usage(r#"{"status":"SUCCESS"}"#).is_none());
+        assert_eq!(parse_agy_usage(r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#), Some(json!({})));
+    }
+
+    fn usage(ts: f64, account: &str, rem: f64) -> Value {
+        json!({"ts": ts, "account": account, "quota": {"gemini-weekly": {"remaining_fraction": rem}}})
+    }
+
+    #[test]
+    fn old_number_needs_a_known_account() {
+        let unknown = json!({"ts": 1000.0, "account": null, "quota": {}});
+        assert!(valid_usage(Some(unknown.clone()), 1000.0 + USAGE_MAX_AGE, 0.0).is_some());
+        assert!(valid_usage(Some(unknown), 1001.0 + USAGE_MAX_AGE, 0.0).is_none());
+        assert!(valid_usage(Some(usage(1000.0, "a", 1.0)), 90000.0, 0.0).is_some());
+        assert!(valid_usage(Some(json!({"ts": 1000.0, "account": "a", "error": true})), 90000.0, 0.0).is_none());
+        // formato da versão anterior, que ficava preso com a conta antiga
+        assert!(valid_usage(Some(json!({"ts": 1000.0, "gemini": {}, "claude": {}})), 1000.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn number_from_before_the_last_login_is_never_shown() {
+        let (cache, pane) = (usage(1000.0, "a", 0.5), usage(1001.0, "a", 0.4));
+        assert!(best_usage(Some(cache.clone()), Some(pane.clone()), 1010.0, 1001.0).is_some_and(|u| u == pane));
+        assert!(best_usage(Some(cache), Some(pane), 1010.0, 1002.0).is_none());
+    }
+
+    #[test]
+    fn newest_of_cache_and_pane_wins_and_account_change_hides_the_old_one() {
+        let (old, new) = (usage(1000.0, "a", 0.5), usage(1005.0, "b", 0.9));
+        assert_eq!(best_usage(Some(old.clone()), Some(new.clone()), 1010.0, 0.0), Some(new.clone()));
+        assert_eq!(best_usage(Some(new.clone()), Some(old.clone()), 1010.0, 0.0), Some(new.clone()));
+        assert_eq!(best_usage(None, Some(new.clone()), 1010.0, 0.0), Some(new));
+        // o agy ainda não informou a cota: só vale o cache da mesma conta
+        assert_eq!(best_usage(Some(old.clone()), Some(json!({"ts": 1005.0, "account": "b"})), 1010.0, 0.0), None);
+        assert_eq!(best_usage(Some(old.clone()), Some(json!({"ts": 1005.0, "account": "a"})), 1010.0, 0.0), Some(old.clone()));
+        // anotação da versão anterior, só com a conversa
+        assert_eq!(best_usage(Some(old.clone()), Some(json!({"conversation": ""})), 1010.0, 0.0), Some(old));
+    }
+
+    #[test]
+    fn pane_note_keeps_the_time_of_the_measure_and_hides_the_email() {
+        let d = |email: &str, rem: f64, secs: i64| json!({"conversation_id": "c1", "email": email,
+            "quota": {"gemini-weekly": {"remaining_fraction": rem, "reset_in_seconds": secs}}});
+        let first = pane_note(None, &d("Ana@x.com", 0.5, 100), 1000.0);
+        assert!(!first.to_string().contains('@'));
+        assert_eq!((&first["conversation"], ts(&first)), (&json!("c1"), 1000.0));
+        let at = |d: Value| ts(&pane_note(Some(first.clone()), &d, 2000.0));
+        assert_eq!(at(d("ana@x.com", 0.5, 90)), 1000.0);
+        assert_eq!(at(d("ana@x.com", 0.4, 90)), 2000.0);
+        assert_eq!(at(d("bia@x.com", 0.5, 90)), 2000.0);
+        assert_eq!(pane_note(None, &json!({}), 1.0), json!({"conversation": ""}));
+    }
+
+    #[test]
+    fn account_comes_from_the_query_log() {
+        let log = "I1 applyAuthResult: email=ana@x.com, a=b\nI2 OAuth: authenticated successfully as ana@x.com\nI3 fim\n";
+        assert_eq!(account_from_log(log), account_id("ana@x.com"));
+        assert!(account_from_log(log).is_some());
+        assert_eq!(account_from_log("You are not logged into Antigravity."), None);
+    }
+
+    #[test]
+    fn old_number_shows_its_age_first() {
+        let line = |age: f64| usage_segs(&usage(now() - age, "a", 0.5), 60, OutputMode::Tmux)[0].items.join(" ");
+        assert!(line(720.0).split("✦").next().unwrap().contains("há 12 min"));
+        assert!(!line(300.0).contains("há"));
+    }
+
+    #[test]
+    fn second_row_is_shared_with_claudecode_extensions() {
+        // o claudecode-extensions grava exatamente este valor
+        let row = "#{?#{==:#{pane_current_command},agy},#{E:@agy-linha},#[fill=default#,bg=default]#{E:@claude-avisos}}";
+        assert!(tmux_block("/x/agy-statusline").contains(&format!("set -g status-format[1] '{row}'\n")));
+        assert!(row_visible(&format!("2|{row}")));
+        assert!(TMUX_UNSET.contains("if-shell -F '#{@claude-avisos}' '' 'set -gu status ; set -gu status-format[1]'"));
     }
 
     #[test]
@@ -2140,6 +2403,155 @@ Claude and GPT models  Five Hour Limit Remaining  80%   2026-12-20 21:00 -04
         assert_eq!(classify("Feito.\n\nMe avise quando reiniciar."), Fim::Pedido);
         assert_eq!(classify("Tudo atualizado na main."), Fim::Concluiu);
         assert_eq!(classify("Veja https://example.com/a?b=1"), Fim::Concluiu);
+    }
+
+    fn said(state: &str, confirm: bool) -> Value {
+        json!({"conversation_id": "c1", "conversation_title": "Corrigir login", "agent_state": state,
+            "tool_confirmation_pending": confirm, "transcript_path": "/t", "cwd": "/p"})
+    }
+
+    #[test]
+    fn open_note_times_the_state_and_drops_late_calls() {
+        let work = open_note(None, &said("working", false), 100.0).unwrap();
+        let idle = open_note(Some(work.clone()), &said("idle", false), 110.0).unwrap();
+        assert_eq!((&idle["since"], &idle["worked"]), (&json!(110.0), &json!(true)));
+        // digitar chama a statusLine de novo sem mudar o estado
+        assert_eq!(open_note(Some(idle.clone()), &said("idle", false), 150.0).unwrap()["since"], json!(110.0));
+        assert_eq!(open_note(Some(idle), &said("working", false), 105.0), None);
+        let asked = open_note(Some(work), &said("tool_use", true), 120.0).unwrap();
+        assert_eq!((&asked["since"], &asked["confirm"]), (&json!(120.0), &json!(true)));
+        let running = open_note(None, &said("tool_use", false), 100.0).unwrap();
+        assert_eq!(open_note(Some(running), &said("tool_use", true), 107.0).unwrap()["since"], json!(107.0));
+        // conversa só reaberta, e troca de conversa no mesmo agy
+        let reopened = open_note(None, &said("idle", false), 1.0).unwrap();
+        assert_eq!(reopened["worked"], json!(false));
+        let mut other = said("idle", false);
+        other["conversation_id"] = json!("c2");
+        assert_eq!(open_note(Some(asked), &other, 130.0).unwrap()["worked"], json!(false));
+    }
+
+    // Passos reais do transcript.jsonl do agy 1.6.2
+    #[test]
+    fn last_step_reads_every_ending() {
+        let user = r#"{"type":"USER_INPUT","status":"DONE","content":"oi"}"#;
+        let tool = r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"","tool_calls":[{"name":"run_command"}]}"#;
+        let ask = r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"","tool_calls":[{"name":"ask_question"}]}"#;
+        let ran = r#"{"type":"GENERIC","status":"DONE","content":"Command exited with code 0."}"#;
+        let err = r#"{"type":"ERROR_MESSAGE","status":"DONE","content":""}"#;
+        let stop = r#"{"type":"PLANNER_RESPONSE","status":"CANCELED","content":"um dois"}"#;
+        let deny = r#"{"type":"GENERIC","status":"CANCELED","content":"Step was canceled"}"#;
+        let say = |t: &str| json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": t}).to_string();
+        let of = |steps: &[&str]| last_step(&steps.join("\n"));
+        assert_eq!(of(&[user, &say("Feito.")]), Some(Ultimo::Fim(Fim::Concluiu)));
+        assert_eq!(of(&[user, tool, ran, err, &say("Posso seguir?")]), Some(Ultimo::Fim(Fim::Pergunta)));
+        assert_eq!(of(&[user, &say("Me avise quando puder.")]), Some(Ultimo::Fim(Fim::Pedido)));
+        assert_eq!(of(&[user, ask]), Some(Ultimo::Opcoes));
+        assert_eq!(of(&[user, stop]), Some(Ultimo::Fim(Fim::Interrompida)));
+        assert_eq!(of(&[user, tool, deny]), Some(Ultimo::Fim(Fim::Interrompida)));
+        assert_eq!(of(&[user, err]), Some(Ultimo::Fim(Fim::Erro)));
+        assert_eq!(of(&[&say("Posso?"), user]), Some(Ultimo::Fim(Fim::Interrompida)));
+        assert_eq!(of(&[&say("Vou ver."), tool, ran]), None);
+    }
+
+    fn open(id: &str, state: &str, since: f64) -> Value {
+        json!({"conversation": id, "title": id, "state": state, "since": since, "worked": true, "confirm": false, "transcript": id})
+    }
+
+    #[test]
+    fn waiting_covers_every_state_in_order_of_urgency() {
+        let mut perm = open("permissao", "tool_use", 0.0);
+        perm["confirm"] = json!(true);
+        let mut reopened = open("reaberta", "idle", 9990.0);
+        reopened["worked"] = json!(false);
+        let mut untitled = open("sem-titulo", "idle", 9400.0);
+        untitled["title"] = json!("");
+        let all = [
+            open("feita", "idle", 9700.0), open("parada", "idle", 9100.0), open("erro", "idle", 9880.0), open("texto", "idle", 9760.0),
+            open("plano", "reviewing", 9820.0), open("opcoes", "tool_use", 9000.0), perm, untitled, reopened,
+            open("ocupada", "working", 9000.0), open("comando", "tool_use", 9000.0), open("eu", "idle", 9990.0),
+            open("velha", "idle", 10000.0 - IDLE_MAX - 1.0), open("", "idle", 9990.0),
+        ];
+        let last = |t: &str| match t {
+            "feita" => Some(Ultimo::Fim(Fim::Concluiu)),
+            "parada" => Some(Ultimo::Fim(Fim::Interrompida)),
+            "erro" => Some(Ultimo::Fim(Fim::Erro)),
+            "texto" => Some(Ultimo::Fim(Fim::Pergunta)),
+            "opcoes" => Some(Ultimo::Opcoes),
+            _ => None,
+        };
+        let got: Vec<String> = waiting_sessions(&all, "eu", 10000.0, last).iter()
+            .map(|w| format!("{}{} {}", if w.done { "✔ " } else if w.idle { "" } else { "! " }, w.name, w.what)).collect();
+        assert_eq!(got, ["! opcoes fez uma pergunta", "! permissao pede permissão", "erro parou com erro há 2 min",
+            "plano tem um plano para revisar há 3 min", "texto fez uma pergunta há 4 min", "Outra sessão respondeu há 10 min",
+            "✔ feita concluiu há 5 min", "✔ parada interrompida há 15 min"]);
+    }
+
+    fn plain(s: &str) -> String {
+        let mut out = String::new();
+        walk_visible(s, |t, w| {
+            if w > 0 {
+                out.push_str(t);
+            }
+            true
+        });
+        out.replace("##", "#") // escape do tmux
+    }
+
+    #[test]
+    fn row_uses_the_space_and_gives_up_the_least_important_first() {
+        let m = OutputMode::Tmux;
+        let seg = |t: &str| Seg { head: String::new(), items: vec![c(m, GRAY, t)], isep: " ".into() };
+        let wait = |done, name: &str, what: &str| Wait { idle: true, done, age: 0.0, name: name.into(), what: what.into() };
+        let ws = [wait(false, "Corrigir a tela de login do painel", "fez uma pergunta há 4 min"), wait(true, "Atualizar o README", "concluiu há 9 min")];
+        let pr = |n: u8| Some(seg(["#4", "#4 aberto", "#4 feat: login aberto"][n as usize]));
+        let row = |w: usize| {
+            let s = fit_row(&[seg("USO COMPLETO")], &[seg("USO")], &ws, &[seg("main")], &pr, w);
+            assert!(vis_width(&s) <= w, "{w}: {}", plain(&s));
+            plain(&s)
+        };
+        assert_eq!(row(200), "USO COMPLETO │ ⏳ Corrigir a tela de login do painel fez uma pergunta há 4 min · ✔ Atualizar o README concluiu há 9 min │ main │ #4 feat: login aberto");
+        assert_eq!(row(120), "USO COMPLETO │ ⏳ Corrigir a tela de log… fez uma pergunta há 4 min · ✔ Atualizar o README concluiu há 9 min │ main │ #4");
+        assert_eq!(row(90), "USO COMPLETO │ ⏳ Corrigir a tela de login d… fez uma pergunta há 4 min │ main │ #4 aberto");
+        assert_eq!(row(60), "USO COMPLETO │ ⏳ Corrigir a tela… fez uma pergunta há 4 min");
+        assert_eq!(row(50), "USO │ ⏳ Corrigir a tel… fez uma pergunta há 4 min");
+        assert_eq!(row(20), "USO");
+        for w in 3..200 {
+            row(w);
+        }
+        // três esperando em tela estreita: fica a mais urgente e a contagem
+        let ws = ["Primeira", "Segunda", "Terceira"].map(|n| wait(false, n, "fez uma pergunta há 4 min"));
+        assert_eq!(plain(&fit_row(&[seg("USO COMPLETO")], &[seg("USO")], &ws, &[], &|_| None, 50)), "USO │ ⏳ Primeira fez uma pergunta há 4 min · +2");
+    }
+
+    #[test]
+    fn only_a_call_still_owned_by_agy_counts() {
+        let tree = |p: i32| match p {
+            9 => Some((8, "agy-statusline".to_string())),
+            8 => Some((7, "sh".to_string())),
+            7 => Some((3, "agy".to_string())),
+            5 => Some((3, "agy-statusline".to_string())),
+            3 => Some((1, "systemd".to_string())),
+            _ => None,
+        };
+        assert_eq!(agy_pid(9, tree), Some(7));
+        assert_eq!(agy_pid(5, tree), None); // órfão: o agy matou o shell desta chamada
+    }
+
+    #[test]
+    fn hourglass_only_when_someone_waits() {
+        let w = |done| [Wait { idle: true, done, age: 0.0, name: "a".into(), what: "x".into() }];
+        assert_eq!(plain(&layout(&[waiting_seg(&w(true), 24, WAITS_MAX, OutputMode::Ansi)], 80, OutputMode::Ansi).join("")), "✔ a x");
+        assert_eq!(plain(&layout(&[waiting_seg(&w(false), 24, WAITS_MAX, OutputMode::Ansi)], 80, OutputMode::Ansi).join("")), "⏳ a espera por você (x)");
+    }
+
+    #[test]
+    fn dead_process_is_not_open() {
+        let me = std::process::id() as i32;
+        assert!(alive(me, proc_start(me).as_deref()));
+        assert!(!alive(0, None));
+        if let Some(s) = proc_start(me) {
+            assert!(!alive(me, Some(&format!("{s}1"))));
+        }
     }
 
     #[test]
@@ -2159,21 +2571,12 @@ Claude and GPT models  Five Hour Limit Remaining  80%   2026-12-20 21:00 -04
     }
 
     #[test]
-    fn quota_payload_to_usage() {
-        let q = json!({"gemini-5h": {"remaining_fraction": 0.75, "reset_time": "2026-12-21T20:31:49Z"}, "3p-weekly": {"remaining_fraction": 1}});
-        let u = usage_from_quota(&q).unwrap();
-        assert_eq!(u["gemini"]["five_hour"]["used_percentage"], 25.0);
-        assert_eq!(u["gemini"]["five_hour"]["reset_local"], "2026-12-21 16:31");
-        assert_eq!(u["claude"]["seven_day"]["used_percentage"], 0.0);
-        assert!(u["claude"]["five_hour"].is_null());
-        assert!(usage_from_quota(&json!({})).is_none());
-        assert!(usage_from_quota(&Value::Null).is_none());
-    }
-
-    #[test]
-    fn local_stamp_crosses_year() {
-        assert_eq!(local_stamp(iso_epoch("2027-01-01T02:00:00Z").unwrap()), "2026-12-31 22:00");
-        assert_eq!(local_stamp(iso_epoch("2028-02-29T12:05:00Z").unwrap()), "2028-02-29 08:05");
+    fn reset_label_uses_local_day() {
+        let at = |s| iso_epoch(s).unwrap();
+        assert_eq!(reset_label(at("2026-12-22T20:31:49Z"), at("2026-12-22T13:00:00Z")), "16:31");
+        assert_eq!(reset_label(at("2026-12-29T13:09:47Z"), at("2026-12-22T13:00:00Z")), "ter 09:09");
+        // 02:00Z ainda é o dia anterior em GMT-4
+        assert_eq!(reset_label(at("2027-01-01T02:00:00Z"), at("2026-12-31T13:00:00Z")), "22:00");
     }
 
     #[test]
