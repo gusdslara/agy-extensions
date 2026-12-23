@@ -9,7 +9,7 @@ Extensões para o **Antigravity CLI (`agy`)**, inspiradas no `claudecode-extensi
 | [`ctrl-backspace`](ctrl-backspace/) | `Ctrl+Backspace` apaga a palavra atrás no `agy` (via tmux) |
 | [`ctrl-apagar-direto`](ctrl-apagar-direto/) | `Ctrl+Backspace` apaga a palavra atrás no `agy` aberto direto no terminal, sem tmux (`Ctrl+Delete` o `agy` já faz sozinho) |
 
-**Complemento:** [`complementos/claudecode-extensions-statusline-v0.10.0`](complementos/claudecode-extensions-statusline-v0.10.0/) traz os binários da última release da statusline do [`claudecode-extensions`](https://github.com/Chatpolos/claudecode-extensions), para usar o Claude Code ao lado do `agy`.
+**Complemento:** [`complementos/claudecode-extensions-statusline-v0.11.0`](complementos/claudecode-extensions-statusline-v0.11.0/) traz os binários da última release da statusline do [`claudecode-extensions`](https://github.com/Chatpolos/claudecode-extensions), para usar o Claude Code ao lado do `agy`.
 
 ## Destaques da `statusline`
 
@@ -17,7 +17,7 @@ Extensões para o **Antigravity CLI (`agy`)**, inspiradas no `claudecode-extensi
 - **Sem `tmux`**: a linha aparece dentro do próprio `agy`, abaixo da linha padrão dele (`statusLine` do `settings.json`), com a cota que o `agy` informa.
 - **Modo 2 rows no `tmux` (`set -g status 2`)**, só com um painel do `agy` em foco:
   - **Row 0**: barra padrão do `tmux` (`[sessão] janelas %H:%M`).
-  - **Row 1**: `agy-statusline --tmux` ocupando 100% da largura com fundo escuro adaptativo (`#161b22`), mantendo alto contraste mesmo quando o tema do `tmux` usa fundo colorido, e alternando conforme o painel ativo. Com vários `agy` na mesma pasta, cada painel mostra a própria conversa. Em outros programas a linha mostra os avisos do `claudecode-extensions` (`@claude-avisos`), se ele os definir, ou fica vazia.
+  - **Row 1**: `agy-statusline --tmux` ocupando 100% da largura com fundo escuro adaptativo (`#161b22`), mantendo alto contraste mesmo quando o tema do `tmux` usa fundo colorido, e alternando conforme o painel ativo. Com vários `agy` na mesma pasta, cada painel mostra a própria conversa. Em outros programas a linha mostra o que o `claudecode-extensions` definir em `@claude-avisos` (carga, memória, swap e disco da máquina e, com um Claude em foco, os avisos dele), ou fica vazia.
   - Dentro do `agy` a linha não se repete. Se a barra for desligada, ela volta na próxima mudança de estado do `agy`.
 - **Suporte a telas verticais/estreitas**: adapta automaticamente o nível de detalhe para caber em terminais de ~50 colunas (`✦ Gem 5h ○11% 7d ○4% · ✻ Ant 5h ○0% 7d ○0%`).
 - **Outras sessões do `agy` (`⏳` e `✔`)**: avisa quando outro `agy` aberto nesta máquina precisa de você ou terminou. Exemplo: `⏳ Corrigir login fez uma pergunta há 4 min · ✔ Atualizar README concluiu há 9 min`.
@@ -50,7 +50,7 @@ A maioria dos terminais envia `^H` no `Ctrl+Backspace`, e o `agy` lê como Backs
 
 Pode ser usado com o [claudecode-extensions](https://github.com/Chatpolos/claudecode-extensions) (statusline 0.7.0 ou mais nova), em qualquer ordem de instalação:
 
-- **No `tmux`**, o Claude usa a primeira linha da barra e o `agy` a segunda, cada um só com o próprio painel em foco. Fora do `agy`, a segunda linha fica para os avisos do Claude; o `--uninstall` a mantém enquanto eles existirem.
+- **No `tmux`**, o Claude usa a primeira linha da barra e o `agy` a segunda, cada um só com o próprio painel em foco. Fora do `agy`, a segunda linha fica para a máquina e os avisos do Claude; o `--uninstall` a mantém enquanto eles existirem.
 - **Sem `tmux`**, cada um mostra a linha dentro do próprio programa.
 - No `tmux`, `Ctrl+Delete` e `Ctrl+Backspace` de qualquer um dos pacotes valem para os dois programas. Remover um não quebra o outro.
 
