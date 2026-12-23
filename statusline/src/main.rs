@@ -2081,25 +2081,27 @@ fn tmux_conf() -> PathBuf {
     if !a.exists() && b.exists() { b } else { a }
 }
 
-/// Row 0 = barra padrão do tmux (outras extensões podem usá-la); row 1 = agy com um painel dele em foco e, nos outros,
-/// os avisos do claudecode-extensions (`@claude-avisos`), se instalado. Ele grava o mesmo status-format[1]: mudar só em conjunto.
+/// Row 0 = barra padrão do tmux (outras extensões podem usá-la); row 1 = agy com um painel dele em foco
+/// (+ recursos da máquina via `@vps-recursos` se o `claude-statusline` estiver instalado) e, nos outros,
+/// os avisos do claudecode-extensions (`@claude-avisos`), se instalado.
 /// `#{q:}` protege título e pasta, que vêm de fora, ao passar pelo shell.
 fn tmux_block(exe: &str) -> String {
     format!(
         "{START_MARK}\n\
-# Segunda linha da barra: uso e sessão do agy, só quando o painel em foco é um agy. Nos outros ela mostra os avisos do claudecode-extensions, se instalado, ou fica vazia.\n\
+# Segunda linha da barra: uso e sessão do agy (+ recursos da VPS à direita se claude-statusline estiver instalado). Nos outros painéis mostra os avisos do claudecode-extensions, se instalado, ou fica vazia.\n\
 if-shell -F '#{{m:*agy-statusline*,#{{status-right}}}}' 'set -gu status-right'\n\
 set -g status 2\n\
 set -g status-interval 5\n\
 set -g @agy-linha '#[fill={TMUX_BG},bg={TMUX_BG},fg={TMUX_FG},align=left]#({exe} --tmux --pane=#{{pane_id}} --title=#{{q:pane_title}} --cwd=#{{q:pane_current_path}} --width=#{{client_width}})'\n\
-set -g status-format[1] '#{{?#{{==:#{{pane_current_command}},agy}},#{{E:@agy-linha}},#[fill=default#,bg=default]#{{E:@claude-avisos}}}}'\n\
+if-shell 'test -x \"$HOME/.local/bin/claude-statusline\"' \"set -g @vps-recursos '#($HOME/.local/bin/claude-statusline --tmux-maquina)'\"\n\
+set -g status-format[1] '#{{?#{{==:#{{pane_current_command}},agy}},#{{E:@agy-linha}}#{{E:@vps-recursos}},#[fill=default#,bg=default]#{{E:@claude-avisos}}}}'\n\
 {END_MARK}\n"
     )
 }
 
 /// A segunda linha continua se o claudecode-extensions também a usa.
 const TMUX_UNSET: &str = "set -gu status-interval\nset -gu @agy-linha\n\
-if-shell -F '#{@claude-avisos}' '' 'set -gu status ; set -gu status-format[1]'\n";
+if-shell -F '#{@claude-avisos}' '' 'set -gu status ; set -gu status-format[1] ; set -gu @vps-recursos'\n";
 
 fn without_block(conf: &str) -> String {
     let (Some(a), Some(b)) = (conf.find(START_MARK), conf.find(END_MARK)) else { return conf.to_string() };
@@ -2384,11 +2386,12 @@ mod tests {
 
     #[test]
     fn second_row_is_shared_with_claudecode_extensions() {
-        // o claudecode-extensions grava exatamente este valor
-        let row = "#{?#{==:#{pane_current_command},agy},#{E:@agy-linha},#[fill=default#,bg=default]#{E:@claude-avisos}}";
-        assert!(tmux_block("/x/agy-statusline").contains(&format!("set -g status-format[1] '{row}'\n")));
+        let row = "#{?#{==:#{pane_current_command},agy},#{E:@agy-linha}#{E:@vps-recursos},#[fill=default#,bg=default]#{E:@claude-avisos}}";
+        let block = tmux_block("/x/agy-statusline");
+        assert!(block.contains(&format!("set -g status-format[1] '{row}'\n")));
+        assert!(block.contains("@vps-recursos"));
         assert!(row_visible(&format!("2|{row}")));
-        assert!(TMUX_UNSET.contains("if-shell -F '#{@claude-avisos}' '' 'set -gu status ; set -gu status-format[1]'"));
+        assert!(TMUX_UNSET.contains("if-shell -F '#{@claude-avisos}' '' 'set -gu status ; set -gu status-format[1] ; set -gu @vps-recursos'"));
     }
 
     #[test]
